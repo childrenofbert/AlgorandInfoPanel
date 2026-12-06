@@ -65,6 +65,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private readonly PluginText _share = new("stake-share", "Your share of online stake", "—");
 
     private readonly NodeClient _node = new();
+    private readonly ProposalLookup _proposals = new();
     private readonly StatsStore _stats = new();
     private readonly RewardPainter _painter = new();
     private readonly CelebrationPicture _picture = new();
@@ -89,6 +90,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private string? _activeDataDir;
     private Task? _scanTask;
     private Task? _priceTask;
+    private Task? _historyTask;
+    private volatile string[] _addresses = [];
     private volatile bool _scanDone;
     private DateTime _lastPollUtc = DateTime.MinValue;
     private DateTime _lastSaveUtc = DateTime.MinValue;
@@ -371,7 +374,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _lifetime.Cancel();
         try
         {
-            Task.WaitAll(new[] { _scanTask, _priceTask }.OfType<Task>().ToArray(), TimeSpan.FromSeconds(2));
+            Task.WaitAll(new[] { _scanTask, _priceTask, _historyTask }.OfType<Task>().ToArray(), TimeSpan.FromSeconds(2));
         }
         catch
         {
@@ -390,6 +393,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _painter.Dispose();
         _picture.Dispose();
         _prices.Dispose();
+        _proposals.Dispose();
         _node.Dispose();
         _lifetime.Dispose();
     }
@@ -402,7 +406,66 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         string dataDir = NodeClient.FindDataDirectory(_dataFolder);
         _activeDataDir = dataDir;
         _priceTask = Task.Run(() => RefreshPriceAsync(_lifetime.Token), CancellationToken.None);
+        _historyTask = Task.Run(() => FillCreatedAsync(_lifetime.Token), CancellationToken.None);
         _scanTask = Task.Run(() => ScanLogs(dataDir, _lifetime.Token), CancellationToken.None);
+    }
+
+    private async Task FillCreatedAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                string[] addresses = _addresses;
+                if (addresses.Length == 0)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
+                    continue;
+                }
+
+                DateTimeOffset after = _stats.NetworkFilled && _stats.LastCreatedUnix > 0
+                    ? DateTimeOffset.FromUnixTimeSeconds(_stats.LastCreatedUnix).AddHours(-6)
+                    : DateTimeOffset.UtcNow.AddDays(-400);
+
+                var found = new List<FoundBlock>();
+                bool ok = true;
+                foreach (string address in addresses)
+                {
+                    var page = await _proposals.SinceAsync(address, after, cancellationToken);
+                    if (page == null)
+                    {
+                        ok = false;
+                        break;
+                    }
+
+                    found.AddRange(page);
+                }
+
+                if (ok)
+                {
+                    _stats.RememberCreated(found);
+                    _stats.Save();
+                    return;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                // Try the catch-up again. Local tracking covers blocks from here on.
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromMinutes(2), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
     }
 
     private void ScanLogs(string dataDir, CancellationToken cancellationToken)
@@ -490,6 +553,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         }
 
         _keys = snapshot.Keys.ToList();
+        _addresses = _keys.Select(key => key.Address).Where(address => address.Length > 0).Distinct().ToArray();
         UpdateKeyDays(snapshot.LastRound);
         NoteRoundPace(snapshot.LastRound);
         _heartbeatClock.Note(snapshot.LastHeartbeat, snapshot.LastRound, _roundSeconds);
@@ -530,7 +594,9 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             if (block?.Proposer == null || !IsOurs(block.Value.Proposer))
                 continue;
 
-            _stats.Add(DateTimeOffset.UtcNow, 0, 0, 1, block.Value.PayoutMicro);
+            if (!_stats.NoteCreated(round, DateTimeOffset.UtcNow, block.Value.PayoutMicro))
+                continue;
+
             _reward.Value = AlgoFormat.Reward(block.Value.PayoutMicro);
             StartFanfare(block.Value.PayoutMicro, force: false);
         }
@@ -731,10 +797,14 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         expected = 0;
         if (!_paceKnown || !_supplyKnown || !_stakeKnown || _onlineMicro <= 0 || _roundSeconds <= 0)
             return false;
-        var observed = _stats.HistoryLength(DateTimeOffset.UtcNow);
-        if (observed < TimeSpan.FromMinutes(30))
-            return false;
-        double fraction = Math.Min(1d, observed.TotalSeconds / window.TotalSeconds);
+        double fraction = 1d;
+        if (!_stats.NetworkFilled)
+        {
+            var observed = _stats.HistoryLength(DateTimeOffset.UtcNow);
+            if (observed < TimeSpan.FromMinutes(30))
+                return false;
+            fraction = Math.Min(1d, observed.TotalSeconds / window.TotalSeconds);
+        }
         double share = _stakeMicro / (double)_onlineMicro;
         expected = share * (window.TotalSeconds / _roundSeconds) * fraction;
         return true;

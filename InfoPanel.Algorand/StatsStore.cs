@@ -17,6 +17,7 @@ internal sealed class StatsStore
     private readonly object _gate = new();
     private readonly object _fileGate = new();
     private readonly Dictionary<long, Bucket> _minutes = new();
+    private readonly Dictionary<long, PaidBlock> _blocks = new();
     private readonly string _path;
 
     private long _logPosition;
@@ -24,6 +25,7 @@ internal sealed class StatsStore
     private bool _hasReward;
     private long _lastRewardMicro;
     private long _lastCreatedUnix;
+    private bool _networkFilled;
 
     public StatsStore()
     {
@@ -58,6 +60,28 @@ internal sealed class StatsStore
     public long LastCreatedUnix
     {
         get { lock (_gate) return _lastCreatedUnix; }
+    }
+
+    public bool NetworkFilled
+    {
+        get { lock (_gate) return _networkFilled; }
+    }
+
+    public bool NoteCreated(long round, DateTimeOffset when, long rewardMicro)
+    {
+        lock (_gate)
+            return InsertUnlocked(round, when.ToUnixTimeSeconds(), rewardMicro);
+    }
+
+    public void RememberCreated(IReadOnlyList<FoundBlock> blocks)
+    {
+        lock (_gate)
+        {
+            foreach (var block in blocks)
+                InsertUnlocked(block.Round, block.Unix, block.PayoutMicro);
+            _networkFilled = true;
+            PruneUnlocked();
+        }
     }
 
     public void Add(DateTimeOffset when, int votes, int proposals, int created, long rewardMicro)
@@ -119,37 +143,49 @@ internal sealed class StatsStore
     {
         long start = (now - window).ToUnixTimeSeconds() / 60;
         long end = now.ToUnixTimeSeconds() / 60;
-        int total = 0;
+        long startUnix = (now - window).ToUnixTimeSeconds();
+        long endUnix = now.ToUnixTimeSeconds();
         lock (_gate)
         {
+            if (kind == CountKind.Created)
+                return CountCreatedUnlocked(start, end, startUnix, endUnix);
+
+            int total = 0;
             foreach (var pair in _minutes)
             {
                 if (pair.Key < start || pair.Key > end)
                     continue;
-                total += kind switch
-                {
-                    CountKind.Votes => pair.Value.Votes,
-                    CountKind.Proposals => pair.Value.Proposals,
-                    _ => pair.Value.Created,
-                };
+                total += kind == CountKind.Votes ? pair.Value.Votes : pair.Value.Proposals;
             }
-        }
 
-        return total;
+            return total;
+        }
     }
 
     public (long Minute, long Micro)[] Payouts(TimeSpan window, DateTimeOffset now)
     {
         long start = (now - window).ToUnixTimeSeconds() / 60;
         long end = now.ToUnixTimeSeconds() / 60;
+        long startUnix = (now - window).ToUnixTimeSeconds();
+        long endUnix = now.ToUnixTimeSeconds();
         var found = new List<(long Minute, long Micro)>();
         lock (_gate)
         {
-            foreach (var pair in _minutes)
+            if (!_networkFilled)
             {
-                if (pair.Key < start || pair.Key > end || pair.Value.RewardMicro <= 0)
+                foreach (var pair in _minutes)
+                {
+                    if (pair.Key < start || pair.Key > end || pair.Value.RewardMicro <= 0 || pair.Value.Created <= 0)
+                        continue;
+                    found.Add((pair.Key, pair.Value.RewardMicro));
+                }
+            }
+
+            foreach (var block in _blocks.Values)
+            {
+                if (block.Unix < startUnix || block.Unix > endUnix || block.RewardMicro <= 0)
                     continue;
-                found.Add((pair.Key, pair.Value.RewardMicro));
+                found.Add((block.Unix / 60, block.RewardMicro));
             }
         }
 
@@ -166,15 +202,18 @@ internal sealed class StatsStore
         var counts = new int[days];
         lock (_gate)
         {
-            foreach (var pair in _minutes)
+            if (!_networkFilled)
             {
-                if (pair.Value.Created == 0)
-                    continue;
-                var day = DateTimeOffset.FromUnixTimeSeconds(pair.Key * 60).ToLocalTime().Date;
-                int index = (int)(day - start).TotalDays;
-                if ((uint)index < (uint)days)
-                    counts[index] += pair.Value.Created;
+                foreach (var pair in _minutes)
+                {
+                    if (pair.Value.Created == 0)
+                        continue;
+                    AddDay(counts, start, days, pair.Key * 60, pair.Value.Created);
+                }
             }
+
+            foreach (var block in _blocks.Values)
+                AddDay(counts, start, days, block.Unix, 1);
         }
 
         return counts;
@@ -184,18 +223,30 @@ internal sealed class StatsStore
     {
         long start = (now - window).ToUnixTimeSeconds() / 60;
         long end = now.ToUnixTimeSeconds() / 60;
-        long total = 0;
+        long startUnix = (now - window).ToUnixTimeSeconds();
+        long endUnix = now.ToUnixTimeSeconds();
         lock (_gate)
         {
-            foreach (var pair in _minutes)
+            long total = 0;
+            if (!_networkFilled)
             {
-                if (pair.Key < start || pair.Key > end || pair.Value.Created == 0)
-                    continue;
-                total += pair.Value.RewardMicro;
+                foreach (var pair in _minutes)
+                {
+                    if (pair.Key < start || pair.Key > end || pair.Value.Created == 0)
+                        continue;
+                    total += pair.Value.RewardMicro;
+                }
             }
-        }
 
-        return total;
+            foreach (var block in _blocks.Values)
+            {
+                if (block.Unix < startUnix || block.Unix > endUnix)
+                    continue;
+                total += block.RewardMicro;
+            }
+
+            return total;
+        }
     }
 
     public TimeSpan HistoryLength(DateTimeOffset now)
@@ -265,6 +316,24 @@ internal sealed class StatsStore
             hasReward = _hasReward;
             lastReward = _lastRewardMicro;
             lastCreatedUnix = _lastCreatedUnix;
+            PruneUnlocked();
+        }
+
+        bool networkFilled;
+        PaidBlock[] paid;
+        long[] rounds;
+        lock (_gate)
+        {
+            networkFilled = _networkFilled;
+            rounds = new long[_blocks.Count];
+            paid = new PaidBlock[_blocks.Count];
+            int n = 0;
+            foreach (var pair in _blocks)
+            {
+                rounds[n] = pair.Key;
+                paid[n] = pair.Value;
+                n++;
+            }
         }
 
         var tmp = _path + ".tmp";
@@ -272,12 +341,13 @@ internal sealed class StatsStore
         using (var writer = new BinaryWriter(stream))
         {
             writer.Write(0x414C4731); // ALG1
-            writer.Write(2);
+            writer.Write(3);
             writer.Write(logPosition);
             writer.Write(archiveDone);
             writer.Write(hasReward);
             writer.Write(lastReward);
             writer.Write(lastCreatedUnix);
+            writer.Write(networkFilled);
             writer.Write(keys.Length);
             for (int i = 0; i < keys.Length; i++)
             {
@@ -286,6 +356,14 @@ internal sealed class StatsStore
                 writer.Write(minutes[i].Proposals);
                 writer.Write(minutes[i].Created);
                 writer.Write(minutes[i].RewardMicro);
+            }
+
+            writer.Write(rounds.Length);
+            for (int i = 0; i < rounds.Length; i++)
+            {
+                writer.Write(rounds[i]);
+                writer.Write(paid[i].Unix);
+                writer.Write(paid[i].RewardMicro);
             }
         }
 
@@ -304,7 +382,7 @@ internal sealed class StatsStore
             if (reader.ReadInt32() != 0x414C4731)
                 return;
             int version = reader.ReadInt32();
-            if (version is < 1 or > 2)
+            if (version is < 1 or > 3)
                 return;
 
             _logPosition = reader.ReadInt64();
@@ -313,6 +391,8 @@ internal sealed class StatsStore
             _lastRewardMicro = reader.ReadInt64();
             if (version >= 2)
                 _lastCreatedUnix = reader.ReadInt64();
+            if (version >= 3)
+                _networkFilled = reader.ReadBoolean();
             int count = reader.ReadInt32();
             if (count < 0 || count > 2_000_000)
                 return;
@@ -330,6 +410,20 @@ internal sealed class StatsStore
                 _minutes[key] = bucket;
             }
 
+            if (version >= 3 && stream.Position < stream.Length)
+            {
+                int blocks = reader.ReadInt32();
+                if (blocks is < 0 or > 2_000_000)
+                    return;
+                for (int i = 0; i < blocks; i++)
+                {
+                    long round = reader.ReadInt64();
+                    long unix = reader.ReadInt64();
+                    long micro = reader.ReadInt64();
+                    InsertUnlocked(round, unix, micro);
+                }
+            }
+
             if (_lastCreatedUnix == 0)
                 _lastCreatedUnix = LatestCreatedMinute() * 60;
         }
@@ -341,7 +435,75 @@ internal sealed class StatsStore
             _hasReward = false;
             _lastRewardMicro = 0;
             _lastCreatedUnix = 0;
+            _networkFilled = false;
+            _blocks.Clear();
         }
+    }
+
+    private bool InsertUnlocked(long round, long unix, long rewardMicro)
+    {
+        if (round <= 0 || unix <= 0 || _blocks.ContainsKey(round))
+            return false;
+
+        _blocks[round] = new PaidBlock(unix, rewardMicro);
+        if (unix >= _lastCreatedUnix)
+        {
+            _lastCreatedUnix = unix;
+            _lastRewardMicro = rewardMicro;
+        }
+
+        if (rewardMicro > 0)
+            _hasReward = true;
+        return true;
+    }
+
+    private int CountCreatedUnlocked(long startMinute, long endMinute, long startUnix, long endUnix)
+    {
+        int rounds = 0;
+        foreach (var block in _blocks.Values)
+        {
+            if (block.Unix >= startUnix && block.Unix <= endUnix)
+                rounds++;
+        }
+
+        if (_networkFilled)
+            return rounds;
+
+        int fromLog = 0;
+        foreach (var pair in _minutes)
+        {
+            if (pair.Key < startMinute || pair.Key > endMinute)
+                continue;
+            fromLog += pair.Value.Created;
+        }
+
+        return fromLog + rounds;
+    }
+
+    private static void AddDay(int[] counts, DateTime start, int days, long unix, int amount)
+    {
+        var day = DateTimeOffset.FromUnixTimeSeconds(unix).ToLocalTime().Date;
+        int index = (int)(day - start).TotalDays;
+        if ((uint)index < (uint)days)
+            counts[index] += amount;
+    }
+
+    private void PruneUnlocked()
+    {
+        long cutoff = DateTimeOffset.UtcNow.AddDays(-420).ToUnixTimeSeconds();
+        List<long>? drop = null;
+        foreach (var pair in _blocks)
+        {
+            if (pair.Value.Unix >= cutoff)
+                continue;
+            drop ??= new List<long>();
+            drop.Add(pair.Key);
+        }
+
+        if (drop == null)
+            return;
+        foreach (long key in drop)
+            _blocks.Remove(key);
     }
 
     private long LatestCreatedMinute()
@@ -363,6 +525,8 @@ internal sealed class StatsStore
         public int Created;
         public long RewardMicro;
     }
+
+    private readonly record struct PaidBlock(long Unix, long RewardMicro);
 }
 
 internal enum CountKind
