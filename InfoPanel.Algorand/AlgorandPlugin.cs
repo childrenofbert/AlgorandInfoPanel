@@ -35,6 +35,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private readonly PluginText _stakeUsd = new("stake-usd", "Stake in dollars", "—");
     private readonly PluginText _heartbeat = new("heartbeat-age", "Time since heartbeat", "—");
     private readonly PluginText _voteAge = new("vote-age", "Time since last vote", "—");
+    private readonly PluginSensor _voteCoverage = new("vote-coverage", "Vote coverage", 0, "%");
     private readonly PluginText _incentive = new("incentive", "Incentive eligible", "—");
     private readonly PluginText _behind = new("behind", "Seconds behind", "—");
     private readonly PluginText _upgrade = new("upgrade", "Upgrade due", "—");
@@ -47,25 +48,42 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private readonly PluginText _reward = new("last-reward", "Last reward", "—");
     private readonly PluginText _payoutUsd = new("payout-usd", "Last payout in dollars", "—");
     private readonly PluginText _sinceBlock = new("since-block", "Time since last block", "—");
-    private readonly PluginText _keyDays = new("key-days", "Key days left", "—");
+    private readonly PluginSensor _keyDays = new("key-days", "Key days left", 0, " days");
+    private readonly PluginText _keyDate = new("key-date", "Key expiry", "—");
+    private readonly PluginText _nodeVersion = new("node-version", "Node version", "—");
     private readonly PluginSensor[] _votes = CreateCounters("votes", "Votes");
     private readonly PluginSensor[] _proposed = CreateCounters("proposed", "Blocks proposed");
     private readonly PluginSensor[] _created = CreateCounters("created", "Blocks created");
-    private readonly PluginText[] _winRate = CreateTexts("win", "Win rate");
+    private readonly PluginSensor[] _winRate = CreateCounters("win", "Win rate", "%");
     private readonly PluginText _earnedDay = new("earned-day", "Earned past 24 hours", "—");
     private readonly PluginText _earnedWeek = new("earned-week", "Earned past 7 days", "—");
     private readonly PluginText _earnedMonth = new("earned-month", "Earned past 30 days", "—");
     private readonly PluginText _earnedDayUsd = new("earned-day-usd", "Earned past 24 hours in dollars", "—");
     private readonly PluginText _earnedWeekUsd = new("earned-week-usd", "Earned past 7 days in dollars", "—");
     private readonly PluginText _earnedMonthUsd = new("earned-month-usd", "Earned past 30 days in dollars", "—");
-    private readonly PluginText _expectedDay = new("expected-day", "Expected past 24 hours", "—");
-    private readonly PluginText _expectedWeek = new("expected-week", "Expected past 7 days", "—");
-    private readonly PluginText _expectedMonth = new("expected-month", "Expected past 30 days", "—");
+    private readonly PluginText _earnedQuarterUsd = new("earned-quarter-usd", "Earned past 90 days in dollars", "—");
+    private readonly PluginText _earnedYearUsd = new("earned-year-usd", "Earned past year in dollars", "—");
+    private readonly PluginText _earnedAllUsd = new("earned-all-usd", "Earned all time in dollars", "—");
+    private readonly PluginSensor _createdAll = new("created-all", "All-time blocks", 0);
+    private readonly PluginText _earnedAll = new("earned-all", "All-time earned", "—");
+    private readonly PluginSensor _expectedDay = new("expected-day", "Expected past 24 hours", 0);
+    private readonly PluginSensor _expectedWeek = new("expected-week", "Expected past 7 days", 0);
+    private readonly PluginSensor _expectedMonth = new("expected-month", "Expected past 30 days", 0);
     private readonly PluginText _luck = new("luck-today", "Luck today", "—");
-    private readonly PluginText _streak = new("streak", "Payout streak", "—");
+    private readonly PluginSensor _noBlock = new("no-block", "No block probability", 0, "%");
+    private readonly PluginText _blockGap = new("block-gap", "Expected between blocks", "—");
+    private readonly PluginText _nextBlock = new("next-block", "Next block", "—");
+    private readonly PluginSensor _hourChance = new("hour-chance", "Chance of a block this hour", 0, "%");
+    private readonly PluginSensor _apyWeek = new("apy-week", "APY past 7 days", 0, "%");
+    private readonly PluginSensor _apyMonth = new("apy-month", "APY past 30 days", 0, "%");
+    private readonly PluginSensor _apyQuarter = new("apy-quarter", "APY past 90 days", 0, "%");
+    private readonly PluginSensor _apyYear = new("apy-year", "APY past 365 days", 0, "%");
+    private readonly PluginSensor _streak = new("streak", "Payout streak", 0, " days");
     private readonly PluginText _onlineStake = new("online-stake", "Online stake", "—");
     private readonly PluginText _share = new("stake-share", "Your share of online stake", "—");
     private readonly PluginText _cpuClock = new("clock", "Highest core clock", "—");
+    private readonly PluginSensor _diskUsed = new("disk-used", "Node data size", 0, "GB");
+    private readonly PluginSensor _diskFree = new("disk-free", "Free space on node drive", 0, "GB");
 
     private readonly NodeClient _node = new();
     private readonly ProposalLookup _proposals = new();
@@ -96,6 +114,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private Task? _scanTask;
     private Task? _priceTask;
     private Task? _historyTask;
+    private Task? _versionTask;
+    private Task? _diskTask;
     private volatile string[] _addresses = [];
     private volatile bool _scanDone;
     private DateTime _lastPollUtc = DateTime.MinValue;
@@ -123,6 +143,11 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private string _nextVersion = "";
     private bool _luckKnown;
     private double _luckDelta;
+    private readonly Queue<VoteMark> _voteMarks = new();
+    private long _voteMarkRound = -1;
+    private string _versionText = "—";
+    private long _diskUsedBytes = -1;
+    private long _diskFreeBytes = -1;
 
     private FanfareKind _fanfare = FanfareKind.None;
     private DateTime _fanfareStartUtc;
@@ -136,7 +161,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     }
 
     public override TimeSpan UpdateInterval =>
-        _fanfare == FanfareKind.None ? TimeSpan.FromSeconds(1) : TimeSpan.FromMilliseconds(50);
+        _fanfare == FanfareKind.None ? TimeSpan.FromSeconds(1) : TimeSpan.FromMilliseconds(66);
 
     public IReadOnlyList<PluginImageDescriptor> ImageDescriptors { get; } =
     [
@@ -266,6 +291,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         node.Entries.Add(_stakeUsd);
         node.Entries.Add(_heartbeat);
         node.Entries.Add(_voteAge);
+        node.Entries.Add(_voteCoverage);
         node.Entries.Add(_incentive);
         node.Entries.Add(_behind);
         node.Entries.Add(_upgrade);
@@ -274,12 +300,14 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         node.Entries.Add(_reward);
         node.Entries.Add(_sinceBlock);
         node.Entries.Add(_keyDays);
+        node.Entries.Add(_keyDate);
+        node.Entries.Add(_nodeVersion);
         containers.Add(node);
 
         containers.Add(Folder("votes", "Votes", _votes));
         containers.Add(Folder("proposed", "Blocks proposed", _proposed));
         containers.Add(Folder("created", "Blocks created", _created));
-        containers.Add(TextFolder("win", "Win rate", _winRate));
+        containers.Add(Folder("win", "Win rate", _winRate));
 
         var earnings = new PluginContainer("earnings", "Earnings");
         earnings.Entries.Add(_earnedDay);
@@ -288,7 +316,12 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         earnings.Entries.Add(_earnedDayUsd);
         earnings.Entries.Add(_earnedWeekUsd);
         earnings.Entries.Add(_earnedMonthUsd);
+        earnings.Entries.Add(_earnedQuarterUsd);
+        earnings.Entries.Add(_earnedYearUsd);
+        earnings.Entries.Add(_earnedAllUsd);
         earnings.Entries.Add(_payoutUsd);
+        earnings.Entries.Add(_createdAll);
+        earnings.Entries.Add(_earnedAll);
         containers.Add(earnings);
 
         var outlook = new PluginContainer("outlook", "Outlook");
@@ -297,7 +330,18 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         outlook.Entries.Add(_expectedMonth);
         outlook.Entries.Add(_luck);
         outlook.Entries.Add(_streak);
+        outlook.Entries.Add(_noBlock);
+        outlook.Entries.Add(_blockGap);
+        outlook.Entries.Add(_nextBlock);
+        outlook.Entries.Add(_hourChance);
         containers.Add(outlook);
+
+        var apy = new PluginContainer("apy", "Estimated APY");
+        apy.Entries.Add(_apyWeek);
+        apy.Entries.Add(_apyMonth);
+        apy.Entries.Add(_apyQuarter);
+        apy.Entries.Add(_apyYear);
+        containers.Add(apy);
 
         var network = new PluginContainer("network", "Network");
         network.Entries.Add(_onlineStake);
@@ -313,6 +357,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         var computer = new PluginContainer("computer", "Computer");
         computer.Entries.Add(_cpuClock);
+        computer.Entries.Add(_diskUsed);
+        computer.Entries.Add(_diskFree);
         containers.Add(computer);
 
         if (_stats.HasReward)
@@ -406,7 +452,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _lifetime.Cancel();
         try
         {
-            Task.WaitAll(new[] { _scanTask, _priceTask, _historyTask }.OfType<Task>().ToArray(), TimeSpan.FromSeconds(2));
+            Task.WaitAll(new[] { _scanTask, _priceTask, _historyTask, _versionTask, _diskTask }.OfType<Task>().ToArray(), TimeSpan.FromSeconds(2));
         }
         catch
         {
@@ -440,6 +486,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _activeDataDir = dataDir;
         _priceTask = Task.Run(() => RefreshPriceAsync(_lifetime.Token), CancellationToken.None);
         _historyTask = Task.Run(() => FillCreatedAsync(_lifetime.Token), CancellationToken.None);
+        _versionTask = Task.Run(() => WatchVersionAsync(dataDir, _lifetime.Token), CancellationToken.None);
+        _diskTask = Task.Run(() => WatchDiskAsync(dataDir, _lifetime.Token), CancellationToken.None);
         _scanTask = Task.Run(() => ScanLogs(dataDir, _lifetime.Token), CancellationToken.None);
     }
 
@@ -598,6 +646,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         }
 
         _voteClock.Note(lastVote, snapshot.LastRound, _roundSeconds);
+        NoteVoteCoverage(snapshot.LastRound, lastVote);
 
         if (_scanDone)
             TailLog(dataDir, cancellationToken);
@@ -665,14 +714,24 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                 best = key;
         }
 
-        if (best == null)
+        if (best == null || _roundSeconds <= 0)
         {
-            _keyDays.Value = "—";
+            _keyDays.Value = 0;
+            _keyDate.Value = "—";
             return;
         }
 
-        double days = Math.Max(0, best.Value.LastValid - round) * _roundSeconds / 86400d;
-        _keyDays.Value = $"{Math.Floor(days):0} days";
+        long remaining = best.Value.LastValid - round;
+        if (remaining < 0)
+        {
+            _keyDays.Value = 0;
+            _keyDate.Value = "Expired";
+            return;
+        }
+
+        double days = remaining * _roundSeconds / 86400d;
+        _keyDays.Value = (float)Math.Floor(days);
+        _keyDate.Value = days <= 14d ? "Soon" : KeyDateText(days);
     }
 
     private void NoteRoundPace(long round)
@@ -711,6 +770,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _sinceBlock.Value = createdUnix > 0
             ? AlgoFormat.Age(DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(createdUnix), _timeFormat)
             : "—";
+        _nextBlock.Value = NextBlockText(createdUnix);
     }
 
     private void RefreshInsights()
@@ -747,14 +807,31 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         {
             int proposed = _stats.Count(Periods[i].Period, now, CountKind.Proposals);
             int created = _stats.Count(Periods[i].Period, now, CountKind.Created);
-            _winRate[i].Value = AlgoFormat.WinRate(created, proposed);
+            _winRate[i].Value = proposed <= 0 ? 0 : created * 100f / proposed;
         }
 
-        _expectedDay.Value = ExpectedText(TimeSpan.FromHours(24));
-        _expectedWeek.Value = ExpectedText(TimeSpan.FromDays(7));
-        _expectedMonth.Value = ExpectedText(TimeSpan.FromDays(30));
+        _expectedDay.Value = ExpectedValue(TimeSpan.FromHours(24));
+        _expectedWeek.Value = ExpectedValue(TimeSpan.FromDays(7));
+        _expectedMonth.Value = ExpectedValue(TimeSpan.FromDays(30));
         _luck.Value = LuckText(now);
-        _streak.Value = _stats.PayoutStreak(now).ToString(System.Globalization.CultureInfo.InvariantCulture) + " days";
+        _noBlock.Value = NoBlockValue();
+        _blockGap.Value = BlockGapText();
+        _hourChance.Value = HourChanceValue();
+        _voteCoverage.Value = VoteCoverageValue();
+        _nodeVersion.Value = _versionText;
+        if (_diskUsedBytes >= 0)
+            _diskUsed.Value = _diskUsedBytes / 1073741824f;
+        if (_diskFreeBytes >= 0)
+            _diskFree.Value = _diskFreeBytes / 1073741824f;
+        ShowLifetime();
+        ShowDollarTotal(_earnedQuarterUsd, TimeSpan.FromDays(90), price);
+        ShowDollarTotal(_earnedYearUsd, TimeSpan.FromDays(365), price);
+        ShowDollarTotal(_earnedAllUsd, null, price);
+        _apyWeek.Value = ApyValue(TimeSpan.FromDays(7));
+        _apyMonth.Value = ApyValue(TimeSpan.FromDays(30));
+        _apyQuarter.Value = ApyValue(TimeSpan.FromDays(90));
+        _apyYear.Value = ApyValue(TimeSpan.FromDays(365));
+        _streak.Value = _stats.PayoutStreak(now);
         _mood.Value = MoodText(now);
     }
 
@@ -777,12 +854,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         return AlgoFormat.Price(_stats.LastRewardMicro / 1_000_000m * price);
     }
 
-    private string ExpectedText(TimeSpan window)
-    {
-        if (!TryExpected(window, out double expected))
-            return "—";
-        return AlgoFormat.Expected(expected);
-    }
+    private float ExpectedValue(TimeSpan window) =>
+        TryExpected(window, out double expected) ? (float)expected : 0;
 
     private string LuckText(DateTimeOffset now)
     {
@@ -830,6 +903,151 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             return false;
         double days = (_nextRound - _statusRound) * _roundSeconds / 86400d;
         return days < 7d || !_nextSupported;
+    }
+
+    private float NoBlockValue()
+    {
+        if (!_supplyKnown || !_stakeKnown || _onlineMicro <= _stakeMicro || _stakeMicro <= 0 || _statusRound <= 0)
+            return 0;
+        long last = _stats.LastCreatedRound;
+        if (last <= 0 || last > _statusRound)
+            return 0;
+
+        double share = _stakeMicro / (double)_onlineMicro;
+        if (share <= 0 || share >= 1)
+            return 0;
+        double rounds = _statusRound - last;
+        double chance = Math.Exp(rounds * Math.Log(1d - share)) * 100d;
+        if (double.IsNaN(chance) || double.IsInfinity(chance))
+            return 0;
+        return (float)Math.Clamp(chance, 0d, 100d);
+    }
+
+    private string NextBlockText(long createdUnix)
+    {
+        if (createdUnix <= 0 || !_paceKnown || !_supplyKnown || !_stakeKnown || _onlineMicro <= 0 || _stakeMicro <= 0 || _roundSeconds <= 0)
+            return "—";
+
+        double gap = _onlineMicro / (double)_stakeMicro * _roundSeconds;
+        double since = (DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(createdUnix)).TotalSeconds;
+        if (double.IsNaN(gap) || double.IsInfinity(gap) || gap <= 0)
+            return "—";
+        if (since < 0)
+            since = 0;
+
+        double remaining = gap - since;
+        if (remaining >= 0)
+            return AlgoFormat.Age(TimeSpan.FromSeconds(remaining), _timeFormat);
+        return AlgoFormat.Age(TimeSpan.FromSeconds(-remaining), _timeFormat) + " overdue";
+    }
+
+    private float HourChanceValue()
+    {
+        if (!_paceKnown || !_supplyKnown || !_stakeKnown || _onlineMicro <= _stakeMicro || _stakeMicro <= 0 || _roundSeconds <= 0)
+            return 0;
+
+        double share = _stakeMicro / (double)_onlineMicro;
+        if (share <= 0 || share >= 1)
+            return 0;
+
+        double rounds = 3600d / _roundSeconds;
+        double miss = Math.Exp(rounds * Math.Log(1d - share));
+        if (double.IsNaN(miss) || double.IsInfinity(miss))
+            return 0;
+        return (float)Math.Clamp((1d - miss) * 100d, 0d, 100d);
+    }
+
+    private void NoteVoteCoverage(long round, long lastVote)
+    {
+        if (round <= 0 || lastVote <= 0 || round == _voteMarkRound)
+            return;
+
+        _voteMarkRound = round;
+        _voteMarks.Enqueue(new VoteMark(round, lastVote, DateTime.UtcNow));
+        var cutoff = DateTime.UtcNow.AddMinutes(-15);
+        while (_voteMarks.Count > 2 && _voteMarks.Peek().Utc < cutoff)
+            _voteMarks.Dequeue();
+    }
+
+    private float VoteCoverageValue()
+    {
+        if (_voteMarks.Count < 2)
+            return 0;
+
+        var oldest = _voteMarks.Peek();
+        var newest = oldest;
+        foreach (var mark in _voteMarks)
+            newest = mark;
+
+        if ((DateTime.UtcNow - newest.Utc).TotalMinutes > 3)
+            return 0;
+
+        long rounds = newest.Round - oldest.Round;
+        if (rounds < 20)
+            return 0;
+
+        long voted = newest.LastVote - oldest.LastVote;
+        if (voted < 0)
+            voted = 0;
+        return (float)Math.Clamp(voted * 100d / rounds, 0d, 100d);
+    }
+
+    private static string KeyDateText(double daysAhead)
+    {
+        var when = DateTime.Now.AddDays(daysAhead);
+        string pattern = when.Year == DateTime.Now.Year ? "MMM d" : "MMM d, yyyy";
+        return when.ToString(pattern, CultureInfo.InvariantCulture);
+    }
+
+    private void ShowLifetime()
+    {
+        var all = _stats.AllTime();
+        _createdAll.Value = all.Blocks;
+        _earnedAll.Value = all.Blocks == 0 ? "—" : AlgoFormat.Reward(all.RewardMicro);
+    }
+
+    private void ShowDollarTotal(PluginText target, TimeSpan? window, decimal price)
+    {
+        if (price <= 0 || !_stats.NetworkFilled)
+        {
+            target.Value = "—";
+            return;
+        }
+
+        long micro;
+        if (window is TimeSpan span)
+        {
+            micro = _stats.SumReward(span, DateTimeOffset.UtcNow);
+        }
+        else
+        {
+            var all = _stats.AllTime();
+            if (all.Blocks == 0)
+            {
+                target.Value = "—";
+                return;
+            }
+
+            micro = all.RewardMicro;
+        }
+
+        target.Value = AlgoFormat.Price(micro / 1_000_000m * price);
+    }
+
+    private string BlockGapText()
+    {
+        if (!_paceKnown || !_supplyKnown || !_stakeKnown || _onlineMicro <= 0 || _stakeMicro <= 0 || _roundSeconds <= 0)
+            return "—";
+        double rounds = _onlineMicro / (double)_stakeMicro;
+        return AlgoFormat.Gap(rounds * _roundSeconds);
+    }
+
+    private float ApyValue(TimeSpan window)
+    {
+        if (!_stakeKnown || _stakeMicro <= 0 || !_stats.NetworkFilled)
+            return 0;
+        long rewards = _stats.SumReward(window, DateTimeOffset.UtcNow);
+        return (float)(rewards / (double)_stakeMicro * (365d / window.TotalDays) * 100d);
     }
 
     private bool TryExpected(TimeSpan window, out double expected)
@@ -920,6 +1138,109 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             _votes[i].Value = _stats.Count(period, now, CountKind.Votes);
             _proposed[i].Value = _stats.Count(period, now, CountKind.Proposals);
             _created[i].Value = _stats.Count(period, now, CountKind.Created);
+        }
+    }
+
+    private async Task WatchVersionAsync(string dataDir, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            NodeBuild? local = null;
+            NodeBuild? latest = null;
+            try
+            {
+                local = await _node.ReadBuildAsync(dataDir, cancellationToken);
+                latest = await _node.ReadLatestReleaseAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                local = null;
+            }
+
+            if (local is NodeBuild current)
+            {
+                if (latest is NodeBuild remote)
+                {
+                    _versionText = remote.IsNewerThan(current)
+                        ? current.Text + " · " + remote.Text + " out"
+                        : current.Text;
+                }
+                else if (_versionText == "—")
+                {
+                    _versionText = current.Text;
+                }
+            }
+
+            try
+            {
+                await Task.Delay(local is null || latest is null ? TimeSpan.FromMinutes(30) : TimeSpan.FromHours(12), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task WatchDiskAsync(string dataDir, CancellationToken cancellationToken)
+    {
+        DateTime usedAt = DateTime.MinValue;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                string? root = Path.GetPathRoot(Path.GetFullPath(dataDir));
+                if (!string.IsNullOrEmpty(root))
+                    _diskFreeBytes = new DriveInfo(root).AvailableFreeSpace;
+
+                if (Directory.Exists(dataDir) && DateTime.UtcNow - usedAt >= TimeSpan.FromHours(6))
+                {
+                    long used = 0;
+                    var options = new EnumerationOptions
+                    {
+                        RecurseSubdirectories = true,
+                        IgnoreInaccessible = true,
+                        AttributesToSkip = FileAttributes.ReparsePoint,
+                    };
+                    foreach (var file in new DirectoryInfo(dataDir).EnumerateFiles("*", options))
+                    {
+                        if (cancellationToken.IsCancellationRequested)
+                            return;
+                        try
+                        {
+                            used += file.Length;
+                        }
+                        catch
+                        {
+                            // A file can disappear while the folder is being measured.
+                        }
+                    }
+
+                    _diskUsedBytes = used;
+                    usedAt = DateTime.UtcNow;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                // Keep the last sizes.
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromMinutes(15), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 
@@ -1166,33 +1487,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _ => CelebrationLook.TealGold,
     };
 
-    private static PluginText[] CreateTexts(string prefix, string title)
-    {
-        var sensors = new PluginText[Periods.Length];
-        for (int i = 0; i < Periods.Length; i++)
-        {
-            var period = Periods[i];
-            sensors[i] = new PluginText($"{prefix}-{period.Id}", $"{title} {period.Name}", "—");
-        }
-
-        return sensors;
-    }
-
-    private static PluginContainer TextFolder(string id, string name, PluginText[] sensors)
-    {
-        var container = new PluginContainer(id, name);
-        foreach (var sensor in sensors)
-            container.Entries.Add(sensor);
-        return container;
-    }
-
-    private static PluginSensor[] CreateCounters(string prefix, string title)
+    private static PluginSensor[] CreateCounters(string prefix, string title, string? unit = null)
     {
         var sensors = new PluginSensor[Periods.Length];
         for (int i = 0; i < Periods.Length; i++)
         {
             var period = Periods[i];
-            sensors[i] = new PluginSensor($"{prefix}-{period.Id}", $"{title} {period.Name}", 0);
+            sensors[i] = new PluginSensor($"{prefix}-{period.Id}", $"{title} {period.Name}", 0, unit);
         }
 
         return sensors;
@@ -1206,3 +1507,5 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         return container;
     }
 }
+
+internal readonly record struct VoteMark(long Round, long LastVote, DateTime Utc);

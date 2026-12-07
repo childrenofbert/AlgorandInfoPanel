@@ -62,9 +62,46 @@ internal sealed class StatsStore
         get { lock (_gate) return _lastCreatedUnix; }
     }
 
+    public long LastCreatedRound
+    {
+        get
+        {
+            lock (_gate)
+            {
+                long newest = 0;
+                foreach (long round in _blocks.Keys)
+                {
+                    if (round > newest)
+                        newest = round;
+                }
+
+                return newest;
+            }
+        }
+    }
+
     public bool NetworkFilled
     {
         get { lock (_gate) return _networkFilled; }
+    }
+
+    public LifetimeTotal AllTime()
+    {
+        lock (_gate)
+        {
+            int blocks = 0;
+            long reward = 0;
+            long oldest = long.MaxValue;
+            foreach (var block in _blocks.Values)
+            {
+                blocks++;
+                reward += block.RewardMicro;
+                if (block.Unix < oldest)
+                    oldest = block.Unix;
+            }
+
+            return new LifetimeTotal(blocks, reward, oldest == long.MaxValue ? 0 : oldest);
+        }
     }
 
     public bool NoteCreated(long round, DateTimeOffset when, long rewardMicro)
@@ -529,6 +566,8 @@ internal sealed class StatsStore
     private readonly record struct PaidBlock(long Unix, long RewardMicro);
 }
 
+internal readonly record struct LifetimeTotal(int Blocks, long RewardMicro, long OldestUnix);
+
 internal enum CountKind
 {
     Votes,
@@ -594,6 +633,34 @@ internal static class AlgoFormat
     }
 
     public static string Expected(double blocks) => blocks.ToString("0.0", CultureInfo.InvariantCulture);
+
+    public static string Chance(double percent)
+    {
+        double shown = Math.Clamp(percent, 0d, 100d);
+        return Math.Round(shown).ToString("0", CultureInfo.InvariantCulture) + "%";
+    }
+
+    public static string Gap(double seconds)
+    {
+        if (seconds < 1)
+            return "0s";
+        int total = (int)Math.Round(seconds);
+        int minutes = total / 60;
+        if (minutes < 1)
+            return total + "s";
+        if (minutes < 60)
+            return minutes + "m";
+        int hours = minutes / 60;
+        int mins = minutes % 60;
+        if (hours < 48)
+            return mins == 0 ? hours + "h" : hours + "h " + mins + "m";
+        int days = hours / 24;
+        int rest = hours % 24;
+        return rest == 0 ? days + "d" : days + "d " + rest + "h";
+    }
+
+    public static string Apy(double percent) =>
+        percent.ToString("0.0", CultureInfo.InvariantCulture) + "%";
 
     public static string Luck(double blocks)
     {

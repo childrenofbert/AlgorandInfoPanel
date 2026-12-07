@@ -124,15 +124,15 @@ internal sealed class CelebrationArt : IDisposable
             IsAntialias = true,
             Style = SKPaintStyle.Stroke,
             StrokeCap = SKStrokeCap.Round,
-            StrokeWidth = 2.5f,
+            StrokeWidth = 6f,
             Color = new SKColor(255, 226, 160, A(alpha * 0.9f)),
         };
         canvas.Save();
         canvas.Translate(cx, cy);
-        canvas.RotateDegrees(open * 18f);
-        for (int i = 0; i < 16; i++)
+        canvas.RotateDegrees(open * 80f);
+        for (int i = 0; i < 10; i++)
         {
-            canvas.RotateDegrees(360f / 16f);
+            canvas.RotateDegrees(360f / 10f);
             float far = 70f + 150f * open;
             canvas.DrawLine(78, 0, far, 0, ray);
         }
@@ -153,7 +153,7 @@ internal sealed class CelebrationArt : IDisposable
     {
         float cx = width / 2f;
         float cy = height / 2f + 4;
-        float reveal = Ease(Math.Clamp(t / 0.4f, 0f, 1f));
+        float reveal = Ease(Math.Clamp(t / 0.22f, 0f, 1f));
         using var tail = new SKPaint { IsAntialias = true, Color = new SKColor(176, 42, 48, A(alpha)) };
         canvas.DrawRect(cx - 28, cy + 48, 22, 36 * reveal, tail);
         canvas.DrawRect(cx + 6, cy + 48, 22, 36 * reveal, tail);
@@ -229,16 +229,16 @@ internal sealed class CelebrationArt : IDisposable
             new SKColor(170, 220, 255),
         };
         using var paint = new SKPaint { IsAntialias = true };
-        for (int i = 0; i < 42; i++)
+        for (int i = 0; i < 16; i++)
         {
-            float x = 16 + (i * 97 % (width - 32));
-            float fall = (i * 53 % height) + t * (90 + (i % 6) * 28);
-            float y = fall % (height + 24) - 16;
-            paint.Color = colors[i % colors.Length].WithAlpha(A(alpha * (i % 3 == 0 ? 1f : 0.75f)));
+            float x = 20 + (i * 137 % (width - 48));
+            float fall = (i * 41 % height) + t * height * 2.4f;
+            float y = fall % (height + 28) - 14;
+            paint.Color = colors[i % colors.Length].WithAlpha(A(alpha));
             canvas.Save();
             canvas.Translate(x, y);
-            canvas.RotateDegrees((i * 28 + t * 80) % 180);
-            canvas.DrawRoundRect(-6, -2.5f, i % 2 == 0 ? 12 : 8, 5, 2, 2, paint);
+            canvas.RotateDegrees((i * 40 + t * 540f) % 360);
+            canvas.DrawRoundRect(-10, -4, i % 2 == 0 ? 20 : 14, 8, 2, 2, paint);
             canvas.Restore();
         }
 
@@ -325,14 +325,14 @@ internal sealed class CelebrationArt : IDisposable
     {
         using var paint = new SKPaint { IsAntialias = true };
         float travel = Ease(Math.Clamp(t / 0.7f, 0f, 1f));
-        for (int i = 0; i < 18; i++)
+        for (int i = 0; i < 10; i++)
         {
-            double angle = (i / 18.0) * Math.PI * 2.0 - Math.PI / 2.0;
-            float radius = 24f + 126f * travel;
+            double angle = (i / 10.0) * Math.PI * 2.0 - Math.PI / 2.0;
+            float radius = 28f + 150f * travel;
             float x = cx + (float)Math.Cos(angle) * radius;
             float y = cy + (float)Math.Sin(angle) * radius * 0.36f;
-            paint.Color = (i % 2 == 0 ? highlight : accent).WithAlpha(A(alpha * (i % 3 == 0 ? 1f : 0.55f)));
-            canvas.DrawCircle(x, y, i % 3 == 0 ? 3.2f : 2f, paint);
+            paint.Color = (i % 2 == 0 ? highlight : accent).WithAlpha(A(alpha));
+            canvas.DrawCircle(x, y, 6, paint);
         }
     }
 
@@ -346,7 +346,9 @@ internal sealed class CelebrationArt : IDisposable
 
     private static string Amount(double algo, float t)
     {
-        float shown = (float)(algo * Ease(Math.Clamp(t / 0.5f, 0f, 1f)));
+        float steps = Math.Clamp(t / 0.4f, 0f, 1f);
+        int count = steps >= 1f ? 8 : Math.Max(1, (int)Math.Ceiling(steps * 8f));
+        float shown = (float)(algo * count / 8f);
         return shown.ToString("+0.000", System.Globalization.CultureInfo.InvariantCulture);
     }
 

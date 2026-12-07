@@ -6,8 +6,8 @@ internal static class CelebrationMotion
 {
     public static MotionPose At(string intro, string outro, float t)
     {
-        const float introEnd = 0.14f;
-        const float outroStart = 0.78f;
+        const float introEnd = 0.22f;
+        const float outroStart = 0.72f;
         if (t < introEnd)
             return Enter(intro, Ease(t / introEnd));
         if (t > outroStart)
@@ -18,8 +18,8 @@ internal static class CelebrationMotion
     private static MotionPose Enter(string intro, float p) => intro switch
     {
         "Pop" => new(p, 0.55f + 0.45f * BackOut(p), 0f, 0f),
-        "Rise" => new(p, 1f, 0f, (1f - p) * 46f),
-        "Drop" => new(p, 1f, 0f, (1f - p) * -52f),
+        "Rise" => new(p, 1f, 0f, (1f - p) * 90f),
+        "Drop" => new(p, 1f, 0f, (1f - p) * -90f),
         "Zoom" => new(p, 1.45f - 0.45f * p, 0f, 0f),
         "Slide in" => new(Math.Min(1f, p * 1.5f), 1f, (1f - p) * -220f, 0f),
         "Snap" => new(1f, 1f, 0f, 0f),

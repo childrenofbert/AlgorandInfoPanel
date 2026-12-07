@@ -9,6 +9,7 @@ namespace InfoPanel.Algorand;
 internal sealed class NodeClient : IDisposable
 {
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(2) };
+    private readonly HttpClient _slow = new() { Timeout = TimeSpan.FromSeconds(12) };
 
     public NodeClient()
     {
@@ -441,7 +442,65 @@ internal sealed class NodeClient : IDisposable
         return 0;
     }
 
-    public void Dispose() => _http.Dispose();
+    public async Task<NodeBuild?> ReadBuildAsync(string dataDirectory, CancellationToken cancellationToken)
+    {
+        string? token = ReadToken(dataDirectory);
+        int port = ReadPort(dataDirectory);
+        if (string.IsNullOrEmpty(token) || port <= 0)
+            return null;
+
+        using var doc = await GetJsonAsync($"http://127.0.0.1:{port}/versions", token, cancellationToken);
+        if (doc == null || !doc.RootElement.TryGetProperty("build", out var build))
+            return null;
+
+        int major = (int)GetLong(build, "major");
+        int minor = (int)GetLong(build, "minor");
+        int number = (int)GetLong(build, "build_number");
+        if (major <= 0 && minor <= 0)
+            return null;
+        return new NodeBuild(major, minor, number);
+    }
+
+    public async Task<NodeBuild?> ReadLatestReleaseAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/algorand/go-algorand/releases/latest");
+            request.Headers.UserAgent.Add(new ProductInfoHeaderValue("InfoPanel-Algorand", "1.9"));
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+            using var response = await _slow.SendAsync(request, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+                return null;
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+            if (!doc.RootElement.TryGetProperty("tag_name", out var tag))
+                return null;
+            return ParseBuild(tag.GetString());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        _slow.Dispose();
+    }
+
+    private static NodeBuild? ParseBuild(string? tag)
+    {
+        if (string.IsNullOrEmpty(tag))
+            return null;
+        var match = Regex.Match(tag, @"(\d+)\.(\d+)\.(\d+)");
+        if (!match.Success)
+            return null;
+        return new NodeBuild(
+            int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture),
+            int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture),
+            int.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture));
+    }
 }
 
 internal sealed record NodeSnapshot(
@@ -463,5 +522,19 @@ internal sealed record NodeSnapshot(
     bool SupplyKnown);
 
 internal readonly record struct PartKey(string Address, long FirstValid, long LastValid, long LastVote);
+
+internal readonly record struct NodeBuild(int Major, int Minor, int Build)
+{
+    public string Text => $"{Major}.{Minor}.{Build}";
+
+    public bool IsNewerThan(NodeBuild other)
+    {
+        if (Major != other.Major)
+            return Major > other.Major;
+        if (Minor != other.Minor)
+            return Minor > other.Minor;
+        return Build > other.Build;
+    }
+}
 
 internal readonly record struct BlockReward(string? Proposer, long PayoutMicro);
