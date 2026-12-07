@@ -24,24 +24,88 @@ internal sealed class NodeClient : IDisposable
                 return full;
         }
 
+        if (OperatingSystem.IsWindows())
+            return WindowsDataDirectory();
+
+        return LinuxDataDirectory();
+    }
+
+    private static string WindowsDataDirectory()
+    {
         string root = Environment.GetEnvironmentVariable("FUNC_DATA_DIR") is { Length: > 0 } env
             ? env
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "func");
+        return Path.Combine(FollowPointer(root), "algorand");
+    }
 
-        string parent = root;
-        string pointer = Path.Combine(root, "algorand.data");
-        if (File.Exists(pointer))
+    private static string LinuxDataDirectory()
+    {
+        string? algorandData = Environment.GetEnvironmentVariable("ALGORAND_DATA");
+        if (!string.IsNullOrWhiteSpace(algorandData) && LooksLikeData(algorandData))
+            return algorandData;
+
+        if (Environment.GetEnvironmentVariable("FUNC_DATA_DIR") is { Length: > 0 } func)
         {
-            string text = File.ReadAllText(pointer).Trim();
-            if (text.Length > 0)
-                parent = text;
+            string resolved = ResolveNodeFolder(func);
+            if (LooksLikeData(resolved))
+                return resolved;
         }
 
-        return Path.Combine(parent, "algorand");
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string[] candidates =
+        [
+            Path.Combine(home, ".algorand"),
+            Path.Combine(home, "node", "data"),
+            Path.Combine(home, "algorand", "data"),
+            Path.Combine(home, ".func"),
+            Path.Combine(home, ".local", "share", "func"),
+            "/var/lib/algorand",
+            "/var/lib/func",
+        ];
+        foreach (string candidate in candidates)
+        {
+            string resolved = ResolveNodeFolder(candidate);
+            if (LooksLikeData(resolved))
+                return resolved;
+            if (LooksLikeData(candidate))
+                return candidate;
+        }
+
+        return Path.Combine(home, ".algorand");
     }
+
+    private static string ResolveNodeFolder(string root)
+    {
+        string parent = FollowPointer(root);
+        string nested = Path.Combine(parent, "algorand");
+        if (LooksLikeData(nested))
+            return nested;
+        if (LooksLikeData(parent))
+            return parent;
+        return nested;
+    }
+
+    private static string FollowPointer(string root)
+    {
+        string pointer = Path.Combine(root, "algorand.data");
+        if (!File.Exists(pointer))
+            return root;
+
+        string text = File.ReadAllText(pointer).Trim();
+        return text.Length > 0 ? text : root;
+    }
+
+    private static bool LooksLikeData(string dir) =>
+        Directory.Exists(dir)
+        && (File.Exists(Path.Combine(dir, "algod.admin.token"))
+            || File.Exists(Path.Combine(dir, "algod.token"))
+            || File.Exists(Path.Combine(dir, "algod.net")));
 
     public static bool ServiceIsRunning()
     {
+        if (OperatingSystem.IsLinux())
+            return LinuxNodeIsRunning();
+
         try
         {
             var start = new ProcessStartInfo
@@ -65,6 +129,27 @@ internal sealed class NodeClient : IDisposable
         {
             return false;
         }
+    }
+
+    private static bool LinuxNodeIsRunning()
+    {
+        try
+        {
+            foreach (string dir in Directory.EnumerateDirectories("/proc"))
+            {
+                if (!int.TryParse(Path.GetFileName(dir), out _))
+                    continue;
+                string comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim();
+                if (comm is "algod" or "algod.exe")
+                    return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return false;
     }
 
     public async Task<NodeSnapshot?> ReadAsync(string dataDirectory, CancellationToken cancellationToken)

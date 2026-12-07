@@ -1,3 +1,4 @@
+using System.Globalization;
 using InfoPanel.Plugins;
 using InfoPanel.Plugins.Graphics;
 using SkiaSharp;
@@ -25,6 +26,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private static readonly string[] OutroLabels = ["Fade", "Shrink", "Fall", "Zoom out", "Slide out", "Snap"];
     private static readonly string[] LengthLabels = ["Short", "Normal", "Long"];
     private static readonly string[] TimeFormats = ["12h 28m", "12h 28m 10s", "748 min", "12:28:10"];
+    private static readonly string[] ClockUnits = ["MHz", "GHz"];
 
     private readonly PluginText _block = new("block", "Current block", "—");
     private readonly PluginText _status = new("status", "Status", "Stopped");
@@ -63,6 +65,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private readonly PluginText _streak = new("streak", "Payout streak", "—");
     private readonly PluginText _onlineStake = new("online-stake", "Online stake", "—");
     private readonly PluginText _share = new("stake-share", "Your share of online stake", "—");
+    private readonly PluginText _cpuClock = new("clock", "Highest core clock", "—");
 
     private readonly NodeClient _node = new();
     private readonly ProposalLookup _proposals = new();
@@ -83,6 +86,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private string _outroLabel = "Fade";
     private string _lengthLabel = "Normal";
     private string _timeFormat = "12h 28m";
+    private string _clockUnit = "MHz";
+    private float _cpuMhz;
     private string _typedPicture = "";
     private string _chosenPicture = CelebrationFile.Load();
     private CelebrationLook _look = CelebrationLook.TealGold;
@@ -190,7 +195,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         {
             Key = "dataFolder",
             DisplayName = "Node data folder",
-            Description = "Folder that contains algod.token. Leave blank to use FUNC's folder.",
+            Description = "Folder that contains the node token. Leave blank to find it automatically.",
             Type = PluginConfigType.String,
             Value = _dataFolder,
         },
@@ -210,6 +215,15 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             Type = PluginConfigType.Choice,
             Value = _timeFormat,
             Options = TimeFormats,
+        },
+        new PluginConfigProperty
+        {
+            Key = "clockUnit",
+            DisplayName = "CPU clock unit",
+            Description = "Show the highest core clock in MHz, or in GHz such as 4.6 GHz.",
+            Type = PluginConfigType.Choice,
+            Value = _clockUnit,
+            Options = ClockUnits,
         },
         new PluginConfigProperty
         {
@@ -297,6 +311,10 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         price.Entries.Add(_changeMonth);
         containers.Add(price);
 
+        var computer = new PluginContainer("computer", "Computer");
+        computer.Entries.Add(_cpuClock);
+        containers.Add(computer);
+
         if (_stats.HasReward)
             _reward.Value = AlgoFormat.Reward(_stats.LastRewardMicro);
         _picture.Load(ActivePicture());
@@ -339,6 +357,14 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                 if (value is string format && TimeFormats.Contains(format))
                     _timeFormat = format;
                 break;
+            case "clockUnit":
+                if (value is string unit && ClockUnits.Contains(unit))
+                {
+                    _clockUnit = unit;
+                    if (_cpuMhz > 0)
+                        _cpuClock.Value = FormatClock(_cpuMhz);
+                }
+                break;
         }
     }
 
@@ -349,6 +375,12 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         if (DateTime.UtcNow - _lastPollUtc >= TimeSpan.FromSeconds(2))
         {
+            float mhz = CpuClock.HighestMhz();
+            if (mhz > 0)
+            {
+                _cpuMhz = mhz;
+                _cpuClock.Value = FormatClock(mhz);
+            }
             await PollAsync(linked.Token);
             _lastPollUtc = DateTime.UtcNow;
         }
@@ -394,6 +426,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _picture.Dispose();
         _prices.Dispose();
         _proposals.Dispose();
+        CpuClock.Close();
         _node.Dispose();
         _lifetime.Dispose();
     }
@@ -657,6 +690,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         _roundSample = round;
         _roundSampleUtc = now;
+    }
+
+    private string FormatClock(float mhz)
+    {
+        if (_clockUnit == "GHz")
+            return (mhz / 1000f).ToString("0.0", CultureInfo.InvariantCulture) + " GHz";
+        return mhz.ToString("0", CultureInfo.InvariantCulture) + " MHz";
     }
 
     private void RefreshClocks()

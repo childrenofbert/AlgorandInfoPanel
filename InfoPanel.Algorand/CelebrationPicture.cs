@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SkiaSharp;
 
@@ -186,6 +187,9 @@ internal static class PicturePicker
 {
     public static string? Choose()
     {
+        if (!OperatingSystem.IsWindows())
+            return ChooseOnLinux();
+
         string? selected = null;
         var thread = new Thread(() => selected = Show())
         {
@@ -195,6 +199,67 @@ internal static class PicturePicker
         thread.Start();
         thread.Join();
         return selected;
+    }
+
+    private static string? ChooseOnLinux()
+    {
+        if (ToolOnPath("zenity"))
+        {
+            return RunTool(
+                "zenity",
+                "--file-selection",
+                "--title=Celebration picture",
+                "--file-filter=Pictures | *.png *.jpg *.jpeg *.gif *.bmp *.webp");
+        }
+
+        if (ToolOnPath("kdialog"))
+            return RunTool("kdialog", "--getopenfilename", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
+        return null;
+    }
+
+    private static bool ToolOnPath(string name)
+    {
+        string? path = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(path))
+            return false;
+
+        foreach (string dir in path.Split(':', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (File.Exists(Path.Combine(dir, name)))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string? RunTool(string fileName, params string[] args)
+    {
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = fileName,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            foreach (string arg in args)
+                start.ArgumentList.Add(arg);
+
+            using var process = Process.Start(start);
+            if (process == null)
+                return null;
+
+            string output = process.StandardOutput.ReadToEnd().Trim();
+            if (!process.WaitForExit(120000))
+                return null;
+            return process.ExitCode == 0 && output.Length > 0 ? output : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string? Show()
