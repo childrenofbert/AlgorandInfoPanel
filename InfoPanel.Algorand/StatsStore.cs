@@ -29,11 +29,7 @@ internal sealed class StatsStore
 
     public StatsStore()
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "InfoPanel", "plugins");
-        Directory.CreateDirectory(dir);
-        _path = Path.Combine(dir, "algorand-node.history.bin");
+        _path = Path.Combine(PluginFiles.Folder(), "algorand-node.history.bin");
         Load();
     }
 
@@ -573,6 +569,35 @@ internal enum CountKind
     Votes,
     Proposals,
     Created,
+}
+
+internal static class PluginFiles
+{
+    public static string Folder()
+    {
+        try
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "InfoPanel", "plugins");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+        catch
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "InfoPanel", "plugins");
+            try
+            {
+                Directory.CreateDirectory(dir);
+            }
+            catch
+            {
+                // Readings still work if nothing can be saved.
+            }
+
+            return dir;
+        }
+    }
 }
 
 internal static class AlgoFormat

@@ -33,4 +33,25 @@
     <RemoveDir Directories="$(OutputPath)runtimes" />
   </Target>
 
+  <!-- Do not ship the SDK deps file: it names Windows and macOS Skia files that are not in the zip. -->
+  <Target Name="WritePortableDepsFile" AfterTargets="Build">
+    <PropertyGroup>
+      <_PortableDeps>{
+  "runtimeTarget": { "name": ".NETCoreApp,Version=v8.0", "signature": "" },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v8.0": {
+      "InfoPanel.Algorand/1.0.0": {
+        "runtime": { "InfoPanel.Algorand.dll": {} }
+      }
+    }
+  },
+  "libraries": {
+    "InfoPanel.Algorand/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
+  }
+}</_PortableDeps>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(OutputPath)InfoPanel.Algorand.deps.json" Lines="$(_PortableDeps)" Overwrite="true" WriteOnlyWhenDifferent="false" />
+  </Target>
+
 </Project>

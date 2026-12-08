@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using InfoPanel.Plugins;
 using InfoPanel.Plugins.Graphics;
@@ -137,6 +138,9 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private bool? _eligible;
     private long _catchupNs;
     private bool _statusKnown;
+    private volatile bool _pollSeen;
+    private volatile bool _algodRunning;
+    private volatile bool _nodeSettled;
     private long _statusRound;
     private long _nextRound;
     private bool _nextSupported = true;
@@ -553,6 +557,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     {
         try
         {
+            // Reading the whole node log, or every file in the data folder, saturates
+            // the disk while algod is still importing the ledger. FUNC then looks stuck.
+            while (!cancellationToken.IsCancellationRequested && LeaveTheDiskAlone())
+                Thread.Sleep(5000);
+            if (cancellationToken.IsCancellationRequested)
+                return;
+
             string archive = Path.Combine(dataDir, "node.archive.log");
             string log = Path.Combine(dataDir, "node.log");
             if (!_stats.ArchiveDone && File.Exists(archive))
@@ -594,6 +605,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     {
         string dataDir = _activeDataDir ?? NodeClient.FindDataDirectory(_dataFolder);
         bool serviceRunning = NodeClient.ServiceIsRunning();
+        _algodRunning = serviceRunning;
+        _pollSeen = true;
         NodeSnapshot? snapshot = null;
         try
         {
@@ -606,11 +619,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         if (snapshot == null || !snapshot.HealthOk)
         {
+            _nodeSettled = false;
             _status.Value = serviceRunning ? "Syncing" : "Stopped";
             return;
         }
 
-        _status.Value = snapshot.Ready && !snapshot.CatchingUp ? "Synced" : "Syncing";
+        _nodeSettled = snapshot.Ready && !snapshot.CatchingUp;
+        _status.Value = _nodeSettled ? "Synced" : "Syncing";
         if (snapshot.LastRound > 0)
             _block.Value = snapshot.LastRound.ToString();
         if (snapshot.StakeKnown)
@@ -659,6 +674,12 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         if (snapshot.LastRound <= _seenRound)
             return;
+
+        if (snapshot.CatchingUp)
+        {
+            _seenRound = snapshot.LastRound;
+            return;
+        }
 
         long from = Math.Max(_seenRound + 1, snapshot.LastRound - 6);
         for (long round = from; round <= snapshot.LastRound; round++)
@@ -1186,42 +1207,46 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         }
     }
 
+    /// <summary>
+    /// True while algod may be writing the ledger. A full folder walk then keeps FUNC from making progress.
+    /// </summary>
+    private bool LeaveTheDiskAlone()
+    {
+        if (!_pollSeen)
+            return true;
+        if (!_algodRunning)
+            return false;
+        return !_nodeSettled;
+    }
+
     private async Task WatchDiskAsync(string dataDir, CancellationToken cancellationToken)
     {
         DateTime usedAt = DateTime.MinValue;
         while (!cancellationToken.IsCancellationRequested)
         {
+            bool skipped = false;
             try
             {
                 string? root = Path.GetPathRoot(Path.GetFullPath(dataDir));
                 if (!string.IsNullOrEmpty(root))
                     _diskFreeBytes = new DriveInfo(root).AvailableFreeSpace;
 
-                if (Directory.Exists(dataDir) && DateTime.UtcNow - usedAt >= TimeSpan.FromHours(6))
+                if (LeaveTheDiskAlone())
                 {
-                    long used = 0;
-                    var options = new EnumerationOptions
+                    skipped = true;
+                }
+                else if (Directory.Exists(dataDir) && DateTime.UtcNow - usedAt >= TimeSpan.FromHours(6))
+                {
+                    long? used = await Task.Run(() => MeasureFolder(dataDir, cancellationToken), cancellationToken);
+                    if (used is long bytes)
                     {
-                        RecurseSubdirectories = true,
-                        IgnoreInaccessible = true,
-                        AttributesToSkip = FileAttributes.ReparsePoint,
-                    };
-                    foreach (var file in new DirectoryInfo(dataDir).EnumerateFiles("*", options))
-                    {
-                        if (cancellationToken.IsCancellationRequested)
-                            return;
-                        try
-                        {
-                            used += file.Length;
-                        }
-                        catch
-                        {
-                            // A file can disappear while the folder is being measured.
-                        }
+                        _diskUsedBytes = bytes;
+                        usedAt = DateTime.UtcNow;
                     }
-
-                    _diskUsedBytes = used;
-                    usedAt = DateTime.UtcNow;
+                    else
+                    {
+                        skipped = true;
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -1235,12 +1260,116 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
             try
             {
-                await Task.Delay(TimeSpan.FromMinutes(15), cancellationToken);
+                await Task.Delay(skipped ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(15), cancellationToken);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
+        }
+    }
+
+    private long? MeasureFolder(string dataDir, CancellationToken cancellationToken)
+    {
+        long? idle = TryIdleDu(dataDir, cancellationToken);
+        if (idle is long bytes)
+            return bytes;
+        if (cancellationToken.IsCancellationRequested || LeaveTheDiskAlone())
+            return null;
+
+        long used = 0;
+        int seen = 0;
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+        };
+        foreach (var file in new DirectoryInfo(dataDir).EnumerateFiles("*", options))
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return null;
+            if ((++seen & 31) == 0)
+            {
+                if (LeaveTheDiskAlone())
+                    return null;
+                Thread.Sleep(20);
+            }
+
+            try
+            {
+                used += file.Length;
+            }
+            catch
+            {
+                // A file can disappear while the folder is being measured.
+            }
+        }
+
+        return used;
+    }
+
+    /// <summary>
+    /// Asks Linux to size the folder in the idle disk class, so algod keeps the drive.
+    /// Returns null when ionice or du is not available.
+    /// </summary>
+    private long? TryIdleDu(string dataDir, CancellationToken cancellationToken)
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+
+        Process? process = null;
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = "ionice",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add("3");
+            start.ArgumentList.Add("du");
+            start.ArgumentList.Add("-sb");
+            start.ArgumentList.Add("--");
+            start.ArgumentList.Add(dataDir);
+            process = Process.Start(start);
+            if (process == null)
+                return null;
+
+            while (!process.WaitForExit(500))
+            {
+                if (cancellationToken.IsCancellationRequested || LeaveTheDiskAlone())
+                {
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch
+                    {
+                        // Already gone.
+                    }
+
+                    return null;
+                }
+            }
+
+            string output = process.StandardOutput.ReadToEnd();
+            int end = 0;
+            while (end < output.Length && output[end] is >= '0' and <= '9')
+                end++;
+            if (end == 0 || !long.TryParse(output.AsSpan(0, end), NumberStyles.None, CultureInfo.InvariantCulture, out long bytes))
+                return null;
+            return bytes;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            process?.Dispose();
         }
     }
 

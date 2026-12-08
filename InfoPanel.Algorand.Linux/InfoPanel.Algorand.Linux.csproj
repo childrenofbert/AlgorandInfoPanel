@@ -1,0 +1,67 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Same source as the Windows plugin, compiled against the Linux app's
+       InfoPanel.Plugins 0.4.9 contract. The Windows app ships that library as 1.0.0,
+       so one DLL cannot load in both programs. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RootNamespace>InfoPanel.Algorand</RootNamespace>
+    <AssemblyName>InfoPanel.Algorand</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\InfoPanel.Algorand\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="InfoPanel.Plugins">
+      <HintPath>..\InfoPanel.Algorand\contracts\linux\InfoPanel.Plugins.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="InfoPanel.Plugins.Graphics">
+      <HintPath>..\InfoPanel.Algorand\contracts\linux\InfoPanel.Plugins.Graphics.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="SkiaSharp" Version="3.119.2">
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="PluginInfo.ini">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <Target Name="RemoveHostProvidedNativeAssets" AfterTargets="Build">
+    <RemoveDir Directories="$(OutputPath)runtimes" />
+  </Target>
+
+  <!-- The SDK deps file lists Windows and macOS Skia files that are not in the
+       zip. Linux refuses to load a plugin whose deps file names missing files.
+       Ship the same minimal file the built-in Stopwatch plugin uses. -->
+  <Target Name="WritePortableDepsFile" AfterTargets="Build">
+    <PropertyGroup>
+      <_PortableDeps>{
+  "runtimeTarget": { "name": ".NETCoreApp,Version=v8.0", "signature": "" },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v8.0": {
+      "InfoPanel.Algorand/1.0.0": {
+        "runtime": { "InfoPanel.Algorand.dll": {} }
+      }
+    }
+  },
+  "libraries": {
+    "InfoPanel.Algorand/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
+  }
+}</_PortableDeps>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(OutputPath)InfoPanel.Algorand.deps.json" Lines="$(_PortableDeps)" Overwrite="true" WriteOnlyWhenDifferent="false" />
+  </Target>
+
+</Project>

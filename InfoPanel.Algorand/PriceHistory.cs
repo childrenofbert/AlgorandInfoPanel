@@ -19,11 +19,7 @@ internal sealed class PriceHistory : IDisposable
     public PriceHistory()
     {
         _http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("InfoPanel-Algorand", "1.2"));
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "InfoPanel", "plugins");
-        Directory.CreateDirectory(dir);
-        _path = Path.Combine(dir, "algorand-node.prices.bin");
+        _path = Path.Combine(PluginFiles.Folder(), "algorand-node.prices.bin");
         Load();
     }
 

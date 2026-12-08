@@ -4,8 +4,8 @@ namespace InfoPanel.Algorand;
 
 internal sealed class CelebrationArt : IDisposable
 {
-    private readonly SKTypeface _typeface = SKTypeface.FromFamilyName("Segoe UI") ?? SKTypeface.Default;
-    private readonly SKTypeface _bold = SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold) ?? SKTypeface.Default;
+    private SKTypeface? _typeface;
+    private SKTypeface? _bold;
 
     public void Draw(SKCanvas canvas, int width, int height, float t, float alpha, FanfareKind kind, double algo, CelebrationLook look)
     {
@@ -45,10 +45,32 @@ internal sealed class CelebrationArt : IDisposable
 
     public void Dispose()
     {
-        if (!ReferenceEquals(_typeface, SKTypeface.Default))
+        if (_typeface != null && !ReferenceEquals(_typeface, SKTypeface.Default))
             _typeface.Dispose();
-        if (!ReferenceEquals(_bold, SKTypeface.Default) && !ReferenceEquals(_bold, _typeface))
+        if (_bold != null && !ReferenceEquals(_bold, SKTypeface.Default) && !ReferenceEquals(_bold, _typeface))
             _bold.Dispose();
+    }
+
+    private SKTypeface Face(bool bold)
+    {
+        if (bold)
+            return _bold ??= OpenFace(true);
+        return _typeface ??= OpenFace(false);
+    }
+
+    private static SKTypeface OpenFace(bool bold)
+    {
+        try
+        {
+            var face = bold
+                ? SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold)
+                : SKTypeface.FromFamilyName("Segoe UI");
+            return face ?? SKTypeface.Default;
+        }
+        catch
+        {
+            return SKTypeface.Default;
+        }
     }
 
     private void DrawCard(SKCanvas canvas, int width, int height, float t, float alpha, FanfareKind kind, double algo, Palette palette)
@@ -338,7 +360,7 @@ internal sealed class CelebrationArt : IDisposable
 
     private void Text(SKCanvas canvas, string text, float cx, float baseline, float size, SKColor color, bool bold)
     {
-        using var font = new SKFont(bold ? _bold : _typeface, size);
+        using var font = new SKFont(Face(bold), size);
         using var paint = new SKPaint { IsAntialias = true, Color = color };
         float width = font.MeasureText(text);
         canvas.DrawText(text, cx - width / 2f, baseline, font, paint);

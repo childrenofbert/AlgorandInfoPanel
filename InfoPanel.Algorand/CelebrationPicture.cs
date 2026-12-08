@@ -147,9 +147,7 @@ internal sealed class CelebrationPicture : IDisposable
 
 internal static class CelebrationFile
 {
-    private static string FilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "InfoPanel", "plugins", "algorand-node.celebration.txt");
+    private static string FilePath => Path.Combine(PluginFiles.Folder(), "algorand-node.celebration.txt");
 
     public static string Load()
     {
