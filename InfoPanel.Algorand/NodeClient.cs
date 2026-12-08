@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -41,20 +42,29 @@ internal sealed class NodeClient : IDisposable
 
     private static string LinuxDataDirectory()
     {
+        // The running node's own -d path. FUNC does not use the home folder;
+        // its service starts algod with the real data directory.
+        string? live = DataDirectoryFromAlgod();
+        if (!string.IsNullOrWhiteSpace(live))
+            return live;
+
         string? algorandData = Environment.GetEnvironmentVariable("ALGORAND_DATA");
         if (!string.IsNullOrWhiteSpace(algorandData) && LooksLikeData(algorandData))
             return algorandData;
 
-        if (Environment.GetEnvironmentVariable("FUNC_DATA_DIR") is { Length: > 0 } func)
-        {
-            string resolved = ResolveNodeFolder(func);
-            if (LooksLikeData(resolved))
-                return resolved;
-        }
+        string funcRoot = Environment.GetEnvironmentVariable("FUNC_DATA_DIR") is { Length: > 0 } func
+            ? func
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "func");
+        string fromFunc = ResolveNodeFolder(funcRoot);
+        if (LooksLikeData(fromFunc))
+            return fromFunc;
+        if (LooksLikeData(Path.Combine(funcRoot, "algorand")))
+            return Path.Combine(funcRoot, "algorand");
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string[] candidates =
         [
+            "/usr/share/func",
             Path.Combine(home, ".algorand"),
             Path.Combine(home, "node", "data"),
             Path.Combine(home, "algorand", "data"),
@@ -72,7 +82,138 @@ internal sealed class NodeClient : IDisposable
                 return candidate;
         }
 
-        return Path.Combine(home, ".algorand");
+        return fromFunc;
+    }
+
+    /// <summary>
+    /// Reads the data directory from the running algod process. The command line is
+    /// not the API token; it is the folder path FUNC passed with -d.
+    /// </summary>
+    private static string? DataDirectoryFromAlgod()
+    {
+        string? other = null;
+        try
+        {
+            foreach (string dir in Directory.EnumerateDirectories("/proc"))
+            {
+                if (!int.TryParse(Path.GetFileName(dir), out _))
+                    continue;
+
+                string comm;
+                try
+                {
+                    comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim();
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (comm is not ("algod" or "algod.exe"))
+                    continue;
+
+                string? path = DataArgument(dir);
+                if (string.IsNullOrWhiteSpace(path))
+                    continue;
+                if (path.Contains("algorand", StringComparison.OrdinalIgnoreCase))
+                    return path;
+                other ??= path;
+            }
+        }
+        catch
+        {
+            return other;
+        }
+
+        return other;
+    }
+
+    private static string? DataArgument(string procDir)
+    {
+        byte[] raw;
+        try
+        {
+            raw = File.ReadAllBytes(Path.Combine(procDir, "cmdline"));
+        }
+        catch
+        {
+            return null;
+        }
+
+        string[] args = Encoding.UTF8.GetString(raw).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < args.Length; i++)
+        {
+            string path;
+            if (args[i] is "-d" or "--datadir")
+            {
+                if (i + 1 >= args.Length)
+                    return null;
+                path = args[i + 1];
+            }
+            else if (args[i].StartsWith("-d=", StringComparison.Ordinal) || args[i].StartsWith("--datadir=", StringComparison.Ordinal))
+            {
+                path = args[i].Split('=', 2)[1];
+            }
+            else
+            {
+                continue;
+            }
+
+            if (!Path.IsPathRooted(path))
+            {
+                try
+                {
+                    path = Path.GetFullPath(path, Path.Combine(procDir, "cwd"));
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            return path;
+        }
+
+        return null;
+    }
+
+    /// <summary>True when the node folder is there but this user is not allowed to read its token.</summary>
+    public static bool TokenBlocked(string dataDirectory)
+    {
+        bool sawFile = false;
+        foreach (string name in new[] { "algod.admin.token", "algod.token" })
+        {
+            string path = Path.Combine(dataDirectory, name);
+            try
+            {
+                if (!File.Exists(path))
+                    continue;
+                sawFile = true;
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        try
+        {
+            return !sawFile && !Directory.Exists(dataDirectory);
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private static string ResolveNodeFolder(string root)

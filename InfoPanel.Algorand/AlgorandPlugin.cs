@@ -148,6 +148,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private bool _luckKnown;
     private double _luckDelta;
     private readonly Queue<VoteMark> _voteMarks = new();
+    private readonly HashSet<long> _proposedRounds = new();
+    private readonly object _proposalGate = new();
     private long _voteMarkRound = -1;
     private string _versionText = "—";
     private long _diskUsedBytes = -1;
@@ -596,14 +598,19 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         }
     }
 
-    private void RememberLogEvent(DateTimeOffset when, int votes, int proposals)
+    private void RememberLogEvent(DateTimeOffset when, int votes, int proposals, long proposalRound)
     {
         _stats.Add(when, votes, proposals, 0, 0);
+        if (proposalRound <= 0)
+            return;
+        lock (_proposalGate)
+            _proposedRounds.Add(proposalRound);
     }
 
     private async Task PollAsync(CancellationToken cancellationToken)
     {
-        string dataDir = _activeDataDir ?? NodeClient.FindDataDirectory(_dataFolder);
+        string dataDir = NodeClient.FindDataDirectory(_dataFolder);
+        _activeDataDir = dataDir;
         bool serviceRunning = NodeClient.ServiceIsRunning();
         _algodRunning = serviceRunning;
         _pollSeen = true;
@@ -620,7 +627,10 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         if (snapshot == null || !snapshot.HealthOk)
         {
             _nodeSettled = false;
-            _status.Value = serviceRunning ? "Syncing" : "Stopped";
+            if (serviceRunning && snapshot == null && NodeClient.TokenBlocked(dataDir))
+                _status.Value = "No access";
+            else
+                _status.Value = serviceRunning ? "Syncing" : "Stopped";
             return;
         }
 
@@ -681,8 +691,15 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             return;
         }
 
-        long from = Math.Max(_seenRound + 1, snapshot.LastRound - 6);
-        for (long round = from; round <= snapshot.LastRound; round++)
+        // A full block is large. Ask for one only after the log says this node proposed it.
+        List<long> due;
+        lock (_proposalGate)
+        {
+            due = _proposedRounds.Where(round => round <= snapshot.LastRound && round >= snapshot.LastRound - 30).ToList();
+            _proposedRounds.RemoveWhere(round => round < snapshot.LastRound - 30);
+        }
+
+        foreach (long round in due)
         {
             BlockReward? block;
             try
@@ -694,7 +711,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                 continue;
             }
 
-            if (block?.Proposer == null || !IsOurs(block.Value.Proposer))
+            if (block == null)
+                continue;
+
+            lock (_proposalGate)
+                _proposedRounds.Remove(round);
+
+            if (block.Value.Proposer == null || !IsOurs(block.Value.Proposer))
                 continue;
 
             if (!_stats.NoteCreated(round, DateTimeOffset.UtcNow, block.Value.PayoutMicro))

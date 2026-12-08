@@ -7,11 +7,13 @@ internal static class LogReader
     private static readonly byte[] VoteMarker = "pseudonode.makeVotes: "u8.ToArray();
     private static readonly byte[] ProposalMarker = "pseudonode.makeProposals: "u8.ToArray();
     private static readonly byte[] TimeMarker = "\"time\":\""u8.ToArray();
+    private static readonly byte[] AtMarker = " at ("u8.ToArray();
 
     /// <summary>
     /// Reads complete new lines and returns the file position of the last line consumed.
+    /// The round is set only for a proposal line, so the caller can fetch that one block.
     /// </summary>
-    public static long Consume(string path, long start, Action<DateTimeOffset, int, int> onEvent, CancellationToken cancellationToken)
+    public static long Consume(string path, long start, Action<DateTimeOffset, int, int, long> onEvent, CancellationToken cancellationToken)
     {
         if (!File.Exists(path))
             return start;
@@ -57,6 +59,11 @@ internal static class LogReader
 
             if (lineStart < read)
                 carry.AddRange(buffer.AsSpan(lineStart, read - lineStart).ToArray());
+
+            // A full chunk means this is the old log, not a few new lines.
+            // Pause so the read cannot take the disk away from algod.
+            if (read == buffer.Length)
+                Thread.Sleep(80);
         }
 
         return consumed;
@@ -67,7 +74,7 @@ internal static class LogReader
         return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(carry);
     }
 
-    private static void Parse(ReadOnlySpan<byte> line, Action<DateTimeOffset, int, int> onEvent)
+    private static void Parse(ReadOnlySpan<byte> line, Action<DateTimeOffset, int, int, long> onEvent)
     {
         if (line.Length > 0 && line[^1] == (byte)'\r')
             line = line[..^1];
@@ -104,9 +111,29 @@ internal static class LogReader
             return;
 
         if (votes)
-            onEvent(when, count, 0);
-        else
-            onEvent(when, 0, count);
+        {
+            onEvent(when, count, 0, 0);
+            return;
+        }
+
+        int at = IndexOf(line, AtMarker);
+        long round = at < 0 ? 0 : ReadLong(line, at + AtMarker.Length);
+        onEvent(when, 0, count, round);
+    }
+
+    private static long ReadLong(ReadOnlySpan<byte> line, int start)
+    {
+        long value = 0;
+        int i = start;
+        if (i >= line.Length || line[i] < (byte)'0' || line[i] > (byte)'9')
+            return 0;
+        while (i < line.Length && line[i] >= (byte)'0' && line[i] <= (byte)'9')
+        {
+            value = value * 10 + (line[i] - (byte)'0');
+            i++;
+        }
+
+        return value;
     }
 
     private static int ReadInt(ReadOnlySpan<byte> line, int start)
