@@ -609,6 +609,9 @@ internal static class AlgoFormat
             : price.ToString("'$'0.0000", CultureInfo.InvariantCulture);
     }
 
+    public static string Dollars(decimal amount) =>
+        amount.ToString("'$'0.00", CultureInfo.InvariantCulture);
+
     public static string Reward(long microAlgo)
     {
         decimal algo = microAlgo / 1_000_000m;

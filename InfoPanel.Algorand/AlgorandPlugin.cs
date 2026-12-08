@@ -883,7 +883,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     {
         long micro = _stats.SumReward(window, DateTimeOffset.UtcNow);
         algoText.Value = AlgoFormat.Reward(micro);
-        dollarText.Value = price > 0 ? AlgoFormat.Price(micro / 1_000_000m * price) : "—";
+        dollarText.Value = price > 0 ? AlgoFormat.Dollars(micro / 1_000_000m * price) : "—";
     }
 
     private string PayoutDollars(decimal currentPrice)
@@ -895,7 +895,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             price = _prices.PriceAt(DateTimeOffset.FromUnixTimeSeconds(_stats.LastCreatedUnix)) ?? currentPrice;
         if (price <= 0)
             return "—";
-        return AlgoFormat.Price(_stats.LastRewardMicro / 1_000_000m * price);
+        return AlgoFormat.Dollars(_stats.LastRewardMicro / 1_000_000m * price);
     }
 
     private float ExpectedValue(TimeSpan window) =>
@@ -1075,7 +1075,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             micro = all.RewardMicro;
         }
 
-        target.Value = AlgoFormat.Price(micro / 1_000_000m * price);
+        target.Value = AlgoFormat.Dollars(micro / 1_000_000m * price);
     }
 
     private string BlockGapText()
