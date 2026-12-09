@@ -141,6 +141,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private volatile bool _pollSeen;
     private volatile bool _algodRunning;
     private volatile bool _nodeSettled;
+    private bool _logLive;
     private long _statusRound;
     private long _nextRound;
     private bool _nextSupported = true;
@@ -494,7 +495,10 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _historyTask = Task.Run(() => FillCreatedAsync(_lifetime.Token), CancellationToken.None);
         _versionTask = Task.Run(() => WatchVersionAsync(dataDir, _lifetime.Token), CancellationToken.None);
         _diskTask = Task.Run(() => WatchDiskAsync(dataDir, _lifetime.Token), CancellationToken.None);
-        _scanTask = Task.Run(() => ScanLogs(dataDir, _lifetime.Token), CancellationToken.None);
+        // Vote and proposal counts follow new log lines after the node is synced.
+        // The old log is never read, including node.archive.log.
+        _scanDone = true;
+        _scanTask = Task.CompletedTask;
     }
 
     private async Task FillCreatedAsync(CancellationToken cancellationToken)
@@ -555,49 +559,6 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         }
     }
 
-    private void ScanLogs(string dataDir, CancellationToken cancellationToken)
-    {
-        try
-        {
-            // Reading the whole node log, or every file in the data folder, saturates
-            // the disk while algod is still importing the ledger. FUNC then looks stuck.
-            while (!cancellationToken.IsCancellationRequested && LeaveTheDiskAlone())
-                Thread.Sleep(5000);
-            if (cancellationToken.IsCancellationRequested)
-                return;
-
-            string archive = Path.Combine(dataDir, "node.archive.log");
-            string log = Path.Combine(dataDir, "node.log");
-            if (!_stats.ArchiveDone && File.Exists(archive))
-            {
-                LogReader.Consume(archive, 0, RememberLogEvent, cancellationToken);
-                _stats.MarkArchiveDone();
-                _stats.Save();
-            }
-
-            long position = _stats.LogPosition;
-            long length = File.Exists(log) ? new FileInfo(log).Length : 0;
-            if (position > length)
-            {
-                LogReader.Consume(archive, position, RememberLogEvent, cancellationToken);
-                position = 0;
-            }
-
-            position = LogReader.Consume(log, position, RememberLogEvent, cancellationToken);
-            if (position >= 0)
-                _stats.SetLogPosition(position);
-            _stats.Save();
-        }
-        catch
-        {
-            // Live readings still work if the log cannot be read.
-        }
-        finally
-        {
-            _scanDone = true;
-        }
-    }
-
     private void RememberLogEvent(DateTimeOffset when, int votes, int proposals, long proposalRound)
     {
         _stats.Add(when, votes, proposals, 0, 0);
@@ -627,6 +588,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         if (snapshot == null || !snapshot.HealthOk)
         {
             _nodeSettled = false;
+            _logLive = false;
             if (serviceRunning && snapshot == null && NodeClient.TokenBlocked(dataDir))
                 _status.Value = "No access";
             else
@@ -635,6 +597,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         }
 
         _nodeSettled = snapshot.Ready && !snapshot.CatchingUp;
+        if (!_nodeSettled)
+            _logLive = false;
         _status.Value = _nodeSettled ? "Synced" : "Syncing";
         if (snapshot.LastRound > 0)
             _block.Value = snapshot.LastRound.ToString();
@@ -673,7 +637,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _voteClock.Note(lastVote, snapshot.LastRound, _roundSeconds);
         NoteVoteCoverage(snapshot.LastRound, lastVote);
 
-        if (_scanDone)
+        if (_scanDone && _nodeSettled)
             TailLog(dataDir, cancellationToken);
 
         if (_seenRound == 0)
@@ -732,19 +696,21 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
     private void TailLog(string dataDir, CancellationToken cancellationToken)
     {
+        if (!_nodeSettled)
+            return;
+
         string log = Path.Combine(dataDir, "node.log");
-        string archive = Path.Combine(dataDir, "node.archive.log");
-        long position = _stats.LogPosition;
         long length = File.Exists(log) ? new FileInfo(log).Length : 0;
-        if (position > length)
-        {
-            LogReader.Consume(archive, position, RememberLogEvent, cancellationToken);
-            position = 0;
-        }
+        // The first look, and the first look after a catch-up, starts at the end of the
+        // file. Lines written while the node was busy are left unread.
+        long position = _logLive ? _stats.LogPosition : length;
+        if (position < 0 || position > length)
+            position = length;
 
         long next = LogReader.Consume(log, position, RememberLogEvent, cancellationToken);
         if (next >= 0)
             _stats.SetLogPosition(next);
+        _logLive = true;
     }
 
     private void UpdateKeyDays(long round)
@@ -1193,7 +1159,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             NodeBuild? latest = null;
             try
             {
-                local = await _node.ReadBuildAsync(dataDir, cancellationToken);
+                if (!LeaveTheDiskAlone())
+                    local = await _node.ReadBuildAsync(dataDir, cancellationToken);
                 latest = await _node.ReadLatestReleaseAsync(cancellationToken);
             }
             catch (OperationCanceledException)

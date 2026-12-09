@@ -324,9 +324,20 @@ internal sealed class NodeClient : IDisposable
         string nextVersion = status.RootElement.TryGetProperty("next-version", out var version) && version.ValueKind == JsonValueKind.String
             ? version.GetString() ?? ""
             : "";
+        // Participation is a short in-memory list and supplies the last vote.
+        // Account and supply open the ledger, so they wait until the node has caught up.
         var parts = await ReadParticipationAsync(root, token, cancellationToken);
-        (long heartbeat, long stakeMicro, bool stakeKnown, bool? eligible) = await ReadAccountsAsync(root, token, parts, cancellationToken);
-        (long onlineMicro, bool supplyKnown) = await ReadSupplyAsync(root, token, cancellationToken);
+        long heartbeat = 0;
+        long stakeMicro = 0;
+        bool stakeKnown = false;
+        bool? eligible = null;
+        long onlineMicro = 0;
+        bool supplyKnown = false;
+        if (ready && !catchingUp)
+        {
+            (heartbeat, stakeMicro, stakeKnown, eligible) = await ReadAccountsAsync(root, token, parts, cancellationToken);
+            (onlineMicro, supplyKnown) = await ReadSupplyAsync(root, token, cancellationToken);
+        }
         return new NodeSnapshot(
             health, ready, round, catchingUp, parts, port, heartbeat, stakeMicro, stakeKnown,
             catchupNs, eligible, nextRound, nextSupported, nextVersion, onlineMicro, supplyKnown);
