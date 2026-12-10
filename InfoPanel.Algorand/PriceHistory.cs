@@ -7,7 +7,8 @@ namespace InfoPanel.Algorand;
 internal sealed class PriceHistory : IDisposable
 {
     private const long Scale = 100_000_000;
-    private const int KeepMinutes = 31 * 24 * 60;
+    private const int DetailMinutes = 31 * 24 * 60;
+    private const int KeepMinutes = 370 * 24 * 60;
 
     private readonly object _gate = new();
     private readonly object _fileGate = new();
@@ -25,12 +26,19 @@ internal sealed class PriceHistory : IDisposable
 
     public async Task EnsureHistoryAsync(CancellationToken cancellationToken)
     {
-        if (Covers(TimeSpan.FromDays(29)))
+        bool needYear = !Covers(TimeSpan.FromDays(360));
+        bool needMonth = !Covers(TimeSpan.FromDays(29));
+        if (!needYear && !needMonth)
             return;
 
-        var fetched = new List<Tick>(1200);
-        await ReadKrakenAsync(fetched, cancellationToken);
-        await ReadCoinbaseAsync(fetched, cancellationToken);
+        var fetched = new List<Tick>(1600);
+        if (needYear)
+            await ReadKrakenAsync(fetched, 1440, cancellationToken);
+        if (needMonth)
+        {
+            await ReadKrakenAsync(fetched, 60, cancellationToken);
+            await ReadCoinbaseAsync(fetched, cancellationToken);
+        }
         if (fetched.Count == 0)
             return;
 
@@ -93,7 +101,7 @@ internal sealed class PriceHistory : IDisposable
         }
     }
 
-    public (long Unix, decimal Price)[] Window(TimeSpan window, bool hourly)
+    public (long Unix, decimal Price)[] Window(TimeSpan window, int bucketMinutes)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long startMinute = (now - (long)window.TotalSeconds) / 60;
@@ -109,27 +117,27 @@ internal sealed class PriceHistory : IDisposable
             if (raw.Count == 0)
                 return [];
 
-            if (!hourly)
+            if (bucketMinutes <= 1)
                 return ToPoints(raw);
 
-            var hours = new List<Tick>();
+            var buckets = new List<Tick>();
             long bucket = long.MinValue;
             Tick last = default;
             foreach (var tick in raw)
             {
-                long hour = tick.Minute / 60;
-                if (hour != bucket)
+                long slot = tick.Minute / bucketMinutes;
+                if (slot != bucket)
                 {
                     if (bucket != long.MinValue)
-                        hours.Add(last);
-                    bucket = hour;
+                        buckets.Add(last);
+                    bucket = slot;
                 }
 
                 last = tick;
             }
 
-            hours.Add(last);
-            return ToPoints(hours);
+            buckets.Add(last);
+            return ToPoints(buckets);
         }
     }
 
@@ -173,11 +181,11 @@ internal sealed class PriceHistory : IDisposable
         }
     }
 
-    private async Task ReadKrakenAsync(List<Tick> into, CancellationToken cancellationToken)
+    private async Task ReadKrakenAsync(List<Tick> into, int intervalMinutes, CancellationToken cancellationToken)
     {
         try
         {
-            using var doc = await GetAsync("https://api.kraken.com/0/public/OHLC?pair=ALGOUSD&interval=60", cancellationToken);
+            using var doc = await GetAsync($"https://api.kraken.com/0/public/OHLC?pair=ALGOUSD&interval={intervalMinutes}", cancellationToken);
             if (doc == null || !doc.RootElement.TryGetProperty("result", out var result))
                 return;
             foreach (var property in result.EnumerateObject())
@@ -249,6 +257,35 @@ internal sealed class PriceHistory : IDisposable
             remove++;
         if (remove > 0)
             _ticks.RemoveRange(0, remove);
+
+        long detailCutoff = nowMinute - DetailMinutes;
+        int detail = 0;
+        while (detail < _ticks.Count && _ticks[detail].Minute < detailCutoff)
+            detail++;
+        if (detail <= 1)
+            return;
+
+        var kept = new List<Tick>();
+        Tick last = _ticks[0];
+        long day = last.Minute / 1440;
+        for (int n = 1; n < detail; n++)
+        {
+            long nextDay = _ticks[n].Minute / 1440;
+            if (nextDay != day)
+            {
+                kept.Add(last);
+                day = nextDay;
+            }
+
+            last = _ticks[n];
+        }
+
+        kept.Add(last);
+        if (kept.Count == detail)
+            return;
+
+        _ticks.RemoveRange(0, detail);
+        _ticks.InsertRange(0, kept);
     }
 
     private int Floor(long minute)

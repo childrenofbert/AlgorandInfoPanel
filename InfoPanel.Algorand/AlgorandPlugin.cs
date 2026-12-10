@@ -46,6 +46,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private readonly PluginText _changeDay = new("price-change-day", "Change past 24 hours", "—");
     private readonly PluginText _changeWeek = new("price-change-week", "Change past 7 days", "—");
     private readonly PluginText _changeMonth = new("price-change-month", "Change past 30 days", "—");
+    private readonly PluginText _changeYear = new("price-change-year", "Change past 365 days", "—");
     private readonly PluginText _reward = new("last-reward", "Last reward", "—");
     private readonly PluginText _payoutUsd = new("payout-usd", "Last payout in dollars", "—");
     private readonly PluginText _sinceBlock = new("since-block", "Time since last block", "—");
@@ -176,6 +177,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         new PluginImageDescriptor("price-24h", "Price past 24 hours", 800, 200),
         new PluginImageDescriptor("price-7d", "Price past 7 days", 800, 200),
         new PluginImageDescriptor("price-30d", "Price past 30 days", 800, 200),
+        new PluginImageDescriptor("price-365d", "Price past 365 days", 800, 200),
         new PluginImageDescriptor("created-7d", "Blocks created past 7 days", 800, 200),
         new PluginImageDescriptor("created-30d", "Blocks created past 30 days", 800, 200),
         new PluginImageDescriptor("luck-meter", "Luck meter", 800, 160),
@@ -360,6 +362,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         price.Entries.Add(_changeDay);
         price.Entries.Add(_changeWeek);
         price.Entries.Add(_changeMonth);
+        price.Entries.Add(_changeYear);
         containers.Add(price);
 
         var computer = new PluginContainer("computer", "Computer");
@@ -505,6 +508,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            bool ok = false;
             try
             {
                 string[] addresses = _addresses;
@@ -519,7 +523,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                     : DateTimeOffset.UtcNow.AddDays(-400);
 
                 var found = new List<FoundBlock>();
-                bool ok = true;
+                ok = true;
                 foreach (string address in addresses)
                 {
                     var page = await _proposals.SinceAsync(address, after, cancellationToken);
@@ -536,7 +540,6 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                 {
                     _stats.RememberCreated(found);
                     _stats.Save();
-                    return;
                 }
             }
             catch (OperationCanceledException)
@@ -546,11 +549,12 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             catch
             {
                 // Try the catch-up again. Local tracking covers blocks from here on.
+                ok = false;
             }
 
             try
             {
-                await Task.Delay(TimeSpan.FromMinutes(2), cancellationToken);
+                await Task.Delay(ok ? TimeSpan.FromMinutes(10) : TimeSpan.FromMinutes(2), cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -701,11 +705,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         string log = Path.Combine(dataDir, "node.log");
         long length = File.Exists(log) ? new FileInfo(log).Length : 0;
-        // The first look, and the first look after a catch-up, starts at the end of the
-        // file. Lines written while the node was busy are left unread.
-        long position = _logLive ? _stats.LogPosition : length;
-        if (position < 0 || position > length)
-            position = length;
+        // Follow new lines. After a gap, reread at most the last 4 MB so a recent
+        // proposal is not skipped and the old log is not walked.
+        const long recent = 4L * 1024 * 1024;
+        long saved = _logLive ? _stats.LogPosition : -1;
+        long position = saved >= 0 && saved <= length && length - saved <= recent
+            ? saved
+            : length > recent ? length - recent : 0;
 
         long next = LogReader.Consume(log, position, RememberLogEvent, cancellationToken);
         if (next >= 0)
@@ -791,7 +797,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             price = _priceUsd;
 
         _stakeUsd.Value = _stakeKnown && price > 0
-            ? AlgoFormat.Price(Math.Round(_stakeMicro / 1_000_000m, 0, MidpointRounding.AwayFromZero) * price)
+            ? AlgoFormat.WholeDollars(_stakeMicro / 1_000_000m * price)
             : "—";
         _incentive.Value = _eligible switch
         {
@@ -1413,6 +1419,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _changeDay.Value = FormatChange(_prices.Change(TimeSpan.FromHours(24)));
         _changeWeek.Value = FormatChange(_prices.Change(TimeSpan.FromDays(7)));
         _changeMonth.Value = FormatChange(_prices.Change(TimeSpan.FromDays(30)));
+        _changeYear.Value = FormatChange(_prices.Change(TimeSpan.FromDays(365)));
     }
 
     private static string FormatChange(decimal? pct) => pct is decimal value ? AlgoFormat.Percent(value) : "—";
@@ -1469,9 +1476,10 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private void DrawCharts()
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        DrawOneChart("price-24h", "PAST 24 HOURS", TimeSpan.FromHours(24), hourly: false, now);
-        DrawOneChart("price-7d", "PAST 7 DAYS", TimeSpan.FromDays(7), hourly: true, now);
-        DrawOneChart("price-30d", "PAST 30 DAYS", TimeSpan.FromDays(30), hourly: true, now);
+        DrawOneChart("price-24h", "PAST 24 HOURS", TimeSpan.FromHours(24), bucketMinutes: 1, now);
+        DrawOneChart("price-7d", "PAST 7 DAYS", TimeSpan.FromDays(7), bucketMinutes: 60, now);
+        DrawOneChart("price-30d", "PAST 30 DAYS", TimeSpan.FromDays(30), bucketMinutes: 60, now);
+        DrawOneChart("price-365d", "PAST 365 DAYS", TimeSpan.FromDays(365), bucketMinutes: 1440, now);
         DrawCreatedChart("created-7d", 7);
         DrawCreatedChart("created-30d", 30);
         DrawLuck();
@@ -1563,11 +1571,11 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         writer.Invalidate();
     }
 
-    private void DrawOneChart(string id, string title, TimeSpan window, bool hourly, long now)
+    private void DrawOneChart(string id, string title, TimeSpan window, int bucketMinutes, long now)
     {
         if (!_chartWriters.TryGetValue(id, out var writer))
             return;
-        var points = _prices.Window(window, hourly);
+        var points = _prices.Window(window, bucketMinutes);
         using var canvas = new SKCanvas(writer.Bitmap);
         PriceChart.Draw(canvas, writer.Width, writer.Height, title, points, now - (long)window.TotalSeconds, now);
         writer.Invalidate();

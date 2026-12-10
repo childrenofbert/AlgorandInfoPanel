@@ -8,6 +8,7 @@ internal static class LogReader
     private static readonly byte[] ProposalMarker = "pseudonode.makeProposals: "u8.ToArray();
     private static readonly byte[] TimeMarker = "\"time\":\""u8.ToArray();
     private static readonly byte[] AtMarker = " at ("u8.ToArray();
+    private static readonly byte[] ForRoundMarker = "for round "u8.ToArray();
 
     /// <summary>
     /// Reads complete new lines and returns the file position of the last line consumed.
@@ -116,8 +117,10 @@ internal static class LogReader
             return;
         }
 
-        int at = IndexOf(line, AtMarker);
-        long round = at < 0 ? 0 : ReadLong(line, at + AtMarker.Length);
+        int forRound = IndexOf(line, ForRoundMarker);
+        int at = forRound < 0 ? IndexOf(line, AtMarker) : -1;
+        int roundAt = forRound >= 0 ? forRound + ForRoundMarker.Length : at < 0 ? -1 : at + AtMarker.Length;
+        long round = roundAt < 0 ? 0 : ReadLong(line, roundAt);
         onEvent(when, 0, count, round);
     }
 
