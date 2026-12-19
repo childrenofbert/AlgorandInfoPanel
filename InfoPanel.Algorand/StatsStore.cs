@@ -612,6 +612,10 @@ internal static class AlgoFormat
     public static string Dollars(decimal amount) =>
         amount.ToString("'$'0.00", CultureInfo.InvariantCulture);
 
+    public static string WholeDollars(decimal amount) =>
+        Math.Round(amount, 0, MidpointRounding.AwayFromZero)
+            .ToString("'$'#,##0", CultureInfo.InvariantCulture);
+
     public static string Reward(long microAlgo)
     {
         decimal algo = microAlgo / 1_000_000m;

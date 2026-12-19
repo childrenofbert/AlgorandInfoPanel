@@ -46,6 +46,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private readonly PluginText _changeDay = new("price-change-day", "Change past 24 hours", "—");
     private readonly PluginText _changeWeek = new("price-change-week", "Change past 7 days", "—");
     private readonly PluginText _changeMonth = new("price-change-month", "Change past 30 days", "—");
+    private readonly PluginText _changeYear = new("price-change-year", "Change past 365 days", "—");
     private readonly PluginText _reward = new("last-reward", "Last reward", "—");
     private readonly PluginText _payoutUsd = new("payout-usd", "Last payout in dollars", "—");
     private readonly PluginText _sinceBlock = new("since-block", "Time since last block", "—");
@@ -106,6 +107,14 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private string _lengthLabel = "Normal";
     private string _timeFormat = "12h 28m";
     private string _clockUnit = "MHz";
+    private string _colorSynced = "green";
+    private string _colorSyncing = "yellow";
+    private string _colorStopped = "red";
+    private string _colorNoAccess = "red";
+    private SKColor _syncedColor = new(61, 220, 120);
+    private SKColor _syncingColor = new(245, 196, 54);
+    private SKColor _stoppedColor = new(255, 84, 84);
+    private SKColor _noAccessColor = new(255, 84, 84);
     private float _cpuMhz;
     private string _typedPicture = "";
     private string _chosenPicture = CelebrationFile.Load();
@@ -120,6 +129,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private volatile string[] _addresses = [];
     private volatile bool _scanDone;
     private DateTime _lastPollUtc = DateTime.MinValue;
+    private DateTime _lastRefreshUtc = DateTime.MinValue;
     private DateTime _lastSaveUtc = DateTime.MinValue;
     private long _seenRound;
     private double _roundSeconds = 2.9;
@@ -141,6 +151,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private volatile bool _pollSeen;
     private volatile bool _algodRunning;
     private volatile bool _nodeSettled;
+    private bool _logLive;
     private long _statusRound;
     private long _nextRound;
     private bool _nextSupported = true;
@@ -166,15 +177,17 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     {
     }
 
-    public override TimeSpan UpdateInterval =>
-        _fanfare == FanfareKind.None ? TimeSpan.FromSeconds(1) : TimeSpan.FromMilliseconds(66);
+    public override TimeSpan UpdateInterval => TimeSpan.FromMilliseconds(66);
 
     public IReadOnlyList<PluginImageDescriptor> ImageDescriptors { get; } =
     [
         new PluginImageDescriptor("reward", "Reward celebration", 800, 250),
+        new PluginImageDescriptor("status-color", "Status in color", 800, 160),
+        new PluginImageDescriptor("status-lights", "Status light", 480, 480),
         new PluginImageDescriptor("price-24h", "Price past 24 hours", 800, 200),
         new PluginImageDescriptor("price-7d", "Price past 7 days", 800, 200),
         new PluginImageDescriptor("price-30d", "Price past 30 days", 800, 200),
+        new PluginImageDescriptor("price-365d", "Price past 365 days", 800, 200),
         new PluginImageDescriptor("created-7d", "Blocks created past 7 days", 800, 200),
         new PluginImageDescriptor("created-30d", "Blocks created past 30 days", 800, 200),
         new PluginImageDescriptor("luck-meter", "Luck meter", 800, 160),
@@ -256,6 +269,10 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             Value = _clockUnit,
             Options = ClockUnits,
         },
+        ColorSetting("colorSynced", "Synced color", _colorSynced),
+        ColorSetting("colorSyncing", "Syncing color", _colorSyncing),
+        ColorSetting("colorStopped", "Stopped color", _colorStopped),
+        ColorSetting("colorNoAccess", "No access color", _colorNoAccess),
         new PluginConfigProperty
         {
             Key = "picture",
@@ -359,6 +376,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         price.Entries.Add(_changeDay);
         price.Entries.Add(_changeWeek);
         price.Entries.Add(_changeMonth);
+        price.Entries.Add(_changeYear);
         containers.Add(price);
 
         var computer = new PluginContainer("computer", "Computer");
@@ -417,7 +435,37 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                         _cpuClock.Value = FormatClock(_cpuMhz);
                 }
                 break;
+            case "colorSynced":
+                ApplyColor(value as string, "green", ref _colorSynced, ref _syncedColor);
+                break;
+            case "colorSyncing":
+                ApplyColor(value as string, "yellow", ref _colorSyncing, ref _syncingColor);
+                break;
+            case "colorStopped":
+                ApplyColor(value as string, "red", ref _colorStopped, ref _stoppedColor);
+                break;
+            case "colorNoAccess":
+                ApplyColor(value as string, "red", ref _colorNoAccess, ref _noAccessColor);
+                break;
         }
+    }
+
+    private static PluginConfigProperty ColorSetting(string key, string name, string value) => new()
+    {
+        Key = key,
+        DisplayName = name,
+        Description = "Color for this status. A name such as green, yellow, red, orange, white, teal, gold, or blue, or a code such as #33CC66.",
+        Type = PluginConfigType.String,
+        Value = value,
+    };
+
+    private static void ApplyColor(string? text, string fallback, ref string stored, ref SKColor color)
+    {
+        string next = string.IsNullOrWhiteSpace(text) ? fallback : text.Trim();
+        if (!StatusArt.TryParse(next, out var parsed))
+            return;
+        stored = next;
+        color = parsed;
     }
 
     public override async Task UpdateAsync(CancellationToken cancellationToken)
@@ -437,11 +485,16 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             _lastPollUtc = DateTime.UtcNow;
         }
 
-        RefreshCounts();
-        RefreshClocks();
-        RefreshInsights();
-        _price.Value = _priceText;
-        RefreshPriceChanges();
+        if (DateTime.UtcNow - _lastRefreshUtc >= TimeSpan.FromSeconds(1))
+        {
+            RefreshCounts();
+            RefreshClocks();
+            RefreshInsights();
+            _price.Value = _priceText;
+            RefreshPriceChanges();
+            _lastRefreshUtc = DateTime.UtcNow;
+        }
+
         DrawFrame();
 
         if (DateTime.UtcNow - _lastSaveUtc >= TimeSpan.FromSeconds(20))
@@ -504,6 +557,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            bool ok = false;
             try
             {
                 string[] addresses = _addresses;
@@ -518,7 +572,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                     : DateTimeOffset.UtcNow.AddDays(-400);
 
                 var found = new List<FoundBlock>();
-                bool ok = true;
+                ok = true;
                 foreach (string address in addresses)
                 {
                     var page = await _proposals.SinceAsync(address, after, cancellationToken);
@@ -535,7 +589,6 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                 {
                     _stats.RememberCreated(found);
                     _stats.Save();
-                    return;
                 }
             }
             catch (OperationCanceledException)
@@ -545,11 +598,12 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             catch
             {
                 // Try the catch-up again. Local tracking covers blocks from here on.
+                ok = false;
             }
 
             try
             {
-                await Task.Delay(TimeSpan.FromMinutes(2), cancellationToken);
+                await Task.Delay(ok ? TimeSpan.FromMinutes(10) : TimeSpan.FromMinutes(2), cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -693,8 +747,6 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _seenRound = snapshot.LastRound;
     }
 
-    private bool _logLive;
-
     private void TailLog(string dataDir, CancellationToken cancellationToken)
     {
         if (!_nodeSettled)
@@ -702,11 +754,13 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         string log = Path.Combine(dataDir, "node.log");
         long length = File.Exists(log) ? new FileInfo(log).Length : 0;
-        // The first look, and the first look after a catch-up, starts at the end of the
-        // file. Lines written while the node was busy are left unread.
-        long position = _logLive ? _stats.LogPosition : length;
-        if (position < 0 || position > length)
-            position = length;
+        // Follow new lines. After a gap, reread at most the last 4 MB so a recent
+        // proposal is not skipped and the old log is not walked.
+        const long recent = 4L * 1024 * 1024;
+        long saved = _logLive ? _stats.LogPosition : -1;
+        long position = saved >= 0 && saved <= length && length - saved <= recent
+            ? saved
+            : length > recent ? length - recent : 0;
 
         long next = LogReader.Consume(log, position, RememberLogEvent, cancellationToken);
         if (next >= 0)
@@ -792,7 +846,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             price = _priceUsd;
 
         _stakeUsd.Value = _stakeKnown && price > 0
-            ? AlgoFormat.Price(Math.Round(_stakeMicro / 1_000_000m, 0, MidpointRounding.AwayFromZero) * price)
+            ? AlgoFormat.WholeDollars(_stakeMicro / 1_000_000m * price)
             : "—";
         _incentive.Value = _eligible switch
         {
@@ -1414,6 +1468,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         _changeDay.Value = FormatChange(_prices.Change(TimeSpan.FromHours(24)));
         _changeWeek.Value = FormatChange(_prices.Change(TimeSpan.FromDays(7)));
         _changeMonth.Value = FormatChange(_prices.Change(TimeSpan.FromDays(30)));
+        _changeYear.Value = FormatChange(_prices.Change(TimeSpan.FromDays(365)));
     }
 
     private static string FormatChange(decimal? pct) => pct is decimal value ? AlgoFormat.Percent(value) : "—";
@@ -1425,6 +1480,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
             DrawCharts();
             _lastChartUtc = DateTime.UtcNow;
         }
+
+        DrawLamp();
 
         if (_rewardWriter == null)
             return;
@@ -1470,9 +1527,11 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
     private void DrawCharts()
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        DrawOneChart("price-24h", "PAST 24 HOURS", TimeSpan.FromHours(24), hourly: false, now);
-        DrawOneChart("price-7d", "PAST 7 DAYS", TimeSpan.FromDays(7), hourly: true, now);
-        DrawOneChart("price-30d", "PAST 30 DAYS", TimeSpan.FromDays(30), hourly: true, now);
+        DrawOneChart("price-24h", "PAST 24 HOURS", TimeSpan.FromHours(24), bucketMinutes: 1, now);
+        DrawOneChart("price-7d", "PAST 7 DAYS", TimeSpan.FromDays(7), bucketMinutes: 60, now);
+        DrawOneChart("price-30d", "PAST 30 DAYS", TimeSpan.FromDays(30), bucketMinutes: 60, now);
+        DrawOneChart("price-365d", "PAST 365 DAYS", TimeSpan.FromDays(365), bucketMinutes: 1440, now);
+        DrawStatusWord();
         DrawCreatedChart("created-7d", 7);
         DrawCreatedChart("created-30d", 30);
         DrawLuck();
@@ -1564,11 +1623,37 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         writer.Invalidate();
     }
 
-    private void DrawOneChart(string id, string title, TimeSpan window, bool hourly, long now)
+    private SKColor StatusColor() => _status.Value switch
+    {
+        "Synced" => _syncedColor,
+        "Syncing" => _syncingColor,
+        "No access" => _noAccessColor,
+        _ => _stoppedColor,
+    };
+
+    private void DrawStatusWord()
+    {
+        if (!_chartWriters.TryGetValue("status-color", out var word))
+            return;
+        using var canvas = new SKCanvas(word.Bitmap);
+        StatusArt.Word(canvas, word.Width, word.Height, _status.Value, StatusColor());
+        word.Invalidate();
+    }
+
+    private void DrawLamp()
+    {
+        if (!_chartWriters.TryGetValue("status-lights", out var lights))
+            return;
+        using var canvas = new SKCanvas(lights.Bitmap);
+        StatusArt.Lamp(canvas, lights.Width, lights.Height, StatusColor(), DateTime.UtcNow.TimeOfDay.TotalSeconds);
+        lights.Invalidate();
+    }
+
+    private void DrawOneChart(string id, string title, TimeSpan window, int bucketMinutes, long now)
     {
         if (!_chartWriters.TryGetValue(id, out var writer))
             return;
-        var points = _prices.Window(window, hourly);
+        var points = _prices.Window(window, bucketMinutes);
         using var canvas = new SKCanvas(writer.Bitmap);
         PriceChart.Draw(canvas, writer.Width, writer.Height, title, points, now - (long)window.TotalSeconds, now);
         writer.Invalidate();
