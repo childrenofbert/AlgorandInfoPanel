@@ -534,6 +534,55 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
         CpuClock.Close();
         _node.Dispose();
         _lifetime.Dispose();
+        SnapshotFeed.WriteClosed();
+    }
+
+    private void PublishSnapshot(NodeSnapshot? snapshot)
+    {
+        long lastVote = 0;
+        var keys = new List<SnapshotKey>();
+        if (snapshot != null)
+        {
+            foreach (var key in snapshot.Keys)
+            {
+                if (key.LastVote > lastVote)
+                    lastVote = key.LastVote;
+                keys.Add(new SnapshotKey
+                {
+                    Address = key.Address,
+                    FirstValid = key.FirstValid,
+                    LastValid = key.LastValid,
+                    LastVote = key.LastVote,
+                });
+            }
+        }
+
+        SnapshotFeed.Write(new SnapshotPayload
+        {
+            UpdatedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            PluginVersion = "1.9.21",
+            Open = true,
+            HealthOk = snapshot?.HealthOk ?? false,
+            Ready = snapshot?.Ready ?? false,
+            CatchingUp = snapshot?.CatchingUp ?? false,
+            NodeSettled = _nodeSettled,
+            Status = _status.Value ?? "Stopped",
+            LastRound = snapshot?.LastRound ?? _statusRound,
+            CatchupNs = snapshot?.CatchupNs ?? _catchupNs,
+            LastHeartbeat = snapshot?.LastHeartbeat ?? 0,
+            LastVote = lastVote,
+            StakeMicro = snapshot?.StakeMicro ?? _stakeMicro,
+            StakeKnown = snapshot?.StakeKnown ?? _stakeKnown,
+            IncentiveEligible = snapshot?.IncentiveEligible ?? _eligible,
+            NextVersionRound = snapshot?.NextVersionRound ?? _nextRound,
+            NextVersionSupported = snapshot?.NextVersionSupported ?? _nextSupported,
+            NextVersion = snapshot?.NextVersion ?? _nextVersion ?? "",
+            OnlineMicro = snapshot?.OnlineMicro ?? _onlineMicro,
+            SupplyKnown = snapshot?.SupplyKnown ?? _supplyKnown,
+            KeyDays = _keyDays.Value,
+            KeyDate = _keyDate.Value ?? "—",
+            Keys = keys,
+        });
     }
 
     private void EnsureScan()
@@ -646,6 +695,7 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
                 _status.Value = "No access";
             else
                 _status.Value = serviceRunning ? "Syncing" : "Stopped";
+            PublishSnapshot(null);
             return;
         }
 
@@ -692,6 +742,8 @@ public sealed class AlgorandPlugin : BasePlugin, IPluginImageProvider, IPluginCo
 
         if (_scanDone && _nodeSettled)
             TailLog(dataDir, cancellationToken);
+
+        PublishSnapshot(snapshot);
 
         if (_seenRound == 0)
         {
